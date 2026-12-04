@@ -42,6 +42,12 @@ _NO_BATCH_READBACK = False
 # Hot CPU MoE polling through plain (non-speculative) decode, see iterate(); EXL3_MOE_CPU_DECODE_HOT=0 disables
 _DECODE_HOT = os.environ.get("EXL3_MOE_CPU_DECODE_HOT", "1") != "0"
 
+# EXL3_MTP_DRAFT_PIPELINE=1: the MTP draft loop with a dynamic window reads each step's confidence back through a
+# non-blocking copy and an event, and launches the next step before waiting on it, so the device runs step k + 1
+# while the host decides whether step k ends the window. A window that ends early discards the one step launched
+# past it; the drafted tokens and the window are the same as without the switch
+_MTP_DRAFT_PIPELINE = os.environ.get("EXL3_MTP_DRAFT_PIPELINE", "0") == "1"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
@@ -50,6 +56,7 @@ class Generator:
     _sparse_flag = False
     _decode_hot = False
     _draft_probs = None
+    _draft_conf_events = None
 
     def __init__(
         self,
@@ -1520,6 +1527,18 @@ class Generator:
             step_seqlens = self._staging("draft_step_seqlens", n_steps, batch_size)
             for i in range(n_steps):
                 torch.add(cache_seqlens, i, out = step_seqlens[i])
+        # Pipelined confidence readback (EXL3_MTP_DRAFT_PIPELINE): the step whose confidence is in flight
+        pipe = _MTP_DRAFT_PIPELINE and cal is not None and not block
+        pending = None
+        ids_staged_n = 0
+        conf_stage = self._staging("draft_conf_pipe", batch_size, window, dtype = torch.float) if pipe else None
+        conf_events = None
+        if pipe:
+            if self._draft_conf_events is None:
+                self._draft_conf_events = []
+            while len(self._draft_conf_events) < window:
+                self._draft_conf_events.append(torch.cuda.Event())
+            conf_events = self._draft_conf_events
         for idx in range(1 if block else window):
             params = {
                 "target_hidden": temp_hidden,
@@ -1574,6 +1593,37 @@ class Generator:
                     if window == 0:
                         return None
                 break
+            if pipe and draft_conf is not None:
+                # Stage this step's confidence and drafted token id on the same stream before recording the
+                # event, so settling the previous step's event lands both in pinned host memory without an
+                # extra torch.cat + synchronous D2H copy at the end of the loop
+                col = conf_stage[:, idx:idx + 1]
+                col.copy_(draft_conf.float().view(batch_size, 1), non_blocking = True)
+                if (
+                    idx == ids_staged_n
+                    and new_ids.is_cuda
+                    and new_ids.device == draft_conf.device
+                    and new_ids.dtype == self.draft_ids_pinned.dtype
+                ):
+                    self.draft_ids_pinned[:batch_size, idx:idx + 1].copy_(
+                        new_ids.view(batch_size, 1), non_blocking = True
+                    )
+                    ids_staged_n = idx + 1
+                ev = conf_events[idx]
+                ev.record(torch.cuda.current_stream(draft_conf.device))
+                if pending is not None:
+                    pidx, pcol, pev = pending
+                    pev.synchronize()
+                    c = pcol.clone()
+                    conf_cols.append(c)
+                    est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if pidx + 1 < window and max(reach) < cal.confidence:
+                        window = pidx + 1
+                        pending = None
+                        break
+                pending = (idx, col, ev)
+                continue
             if cal is not None and draft_conf is not None:
                 c = draft_conf.float().cpu()
                 conf_cols.append(c)
@@ -1582,7 +1632,13 @@ class Generator:
                 if idx + 1 < window and max(reach) < cal.confidence:
                     window = idx + 1
                     break
-        self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
+        if pending is not None:
+            # The last step of a window that ran to its end: its confidence is only labelled, never a stop
+            pidx, pcol, pev = pending
+            pev.synchronize()
+            conf_cols.append(pcol.clone())
+        if ids_staged_n < window:
+            self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
         if cand_cols:
             self._draft_probs = (

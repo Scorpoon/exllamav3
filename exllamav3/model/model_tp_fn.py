@@ -13,6 +13,24 @@ from ..util import log_tp, set_t0
 
 _no_fwd_barrier = os.environ.get("EXL3_TP_NO_FWD_BARRIER", "1") != "0"
 _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
+# EXL3_TP_HC_SHARD=1: row-sharded prefill through the hyperconnection blocks (TransformerBlock._forward_rows),
+# for passes of at least EXL3_TP_HC_SHARD_MIN_ROWS rows; needs the RCCL group (EXL3_TP_RCCL_MIN_KB)
+_hc_shard = os.environ.get("EXL3_TP_HC_SHARD", "0") == "1"
+_hc_shard_min_rows = int(os.environ.get("EXL3_TP_HC_SHARD_MIN_ROWS", "256"))
+
+
+def _hc_shard_region(modules: list):
+    """(first, last) module index of the trailing run of row-shardable blocks that ends in a final
+    GatedResidual mixer, or None"""
+    from ..modules.transformer import TransformerBlock
+    from ..modules.hyperconnections import GatedResidual
+    last = next((i for i, m in enumerate(modules) if isinstance(m, GatedResidual) and not m.use_combine), None)
+    if last is None:
+        return None
+    first = last
+    while first > 0 and isinstance(modules[first - 1], TransformerBlock) and modules[first - 1].rows_ok():
+        first -= 1
+    return (first, last) if first < last else None
 
 
 from ..util.misc import install_parent_death_signal
@@ -272,7 +290,17 @@ def mp_model_forward(
     if stream_hash:
         local_context["_hash_passes"] = local_context.get("_hash_passes", 0) + 1
 
+    shard_first = None
+    if _hc_shard and not warmup and single_idx is None and getattr(backend, "rccl", False):
+        if "hc_shard_region" not in local_context:
+            local_context["hc_shard_region"] = _hc_shard_region(modules)
+        region = local_context["hc_shard_region"]
+        if region is not None:
+            shard_first = region[0]
+
     for idx, module in enumerate(modules):
+        if idx == shard_first and x.dim() == 4 and x.is_contiguous() and x.shape[0] * x.shape[1] >= _hc_shard_min_rows:
+            params["hc_shard"] = backend.rows_shard(x.shape[0] * x.shape[1])
         logits_layer = module.caps.get("logits_output")
         if logits_layer and (num := params.get("last_tokens_only")):
             x = x[..., -num:, :].contiguous()
@@ -287,6 +315,7 @@ def mp_model_forward(
         if prefill and idx == last_kv_module_idx:
             backend.end_cpu_reduce_jobs()
             del params["prefill"]
+            params.pop("hc_shard", None)
             return None
 
     backend.end_cpu_reduce_jobs()

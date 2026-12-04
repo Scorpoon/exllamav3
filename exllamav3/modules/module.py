@@ -94,6 +94,12 @@ class Module(ABC):
     tp_owner: int | None = None
 
     def tp_collect(self, backend, x: torch.Tensor, contribution: bool = True):
+        # Row-sharded prefill (TransformerBlock._forward_rows): a split sublayer's output is only needed on
+        # this rank's rows. A single-owner module still broadcasts all rows (a copy, every row valid)
+        shard = getattr(backend, "row_shard", None)
+        if shard is not None and self.tp_owner is None:
+            backend.rows_reduce_scatter(x, shard, contribution)
+            return
         if self.tp_owner is not None:
             backend.broadcast(x, self.tp_owner)
         else:

@@ -527,6 +527,52 @@ class TPBackendNative:
             )
 
 
+    # Row-sharded prefill (EXL3_TP_HC_SHARD, see TransformerBlock._forward_rows): each rank keeps rows
+    # [r0, r1) of the residual streams, the sublayer inputs are gathered and their outputs reduce-scattered
+    # by rows over the RCCL group. Shards are ceil(R / world) rows; the last one may be short, so the
+    # collectives run on padded buffers when R is not a multiple of the world size
+    row_shard = None
+
+    def rows_shard(self, rows: int) -> tuple | None:
+        if not self.rccl:
+            return None
+        world = len(self.active_devices)
+        rank = self.active_devices.index(self.device)
+        rs = (rows + world - 1) // world
+        r0 = min(rows, rank * rs)
+        return r0, min(rows, r0 + rs), rs, rows
+
+    def rows_all_gather(self, local: torch.Tensor, shard: tuple) -> torch.Tensor:
+        """local: this rank's rows (r1 - r0, ...) -> all rows (R, ...), a fresh contiguous tensor"""
+        r0, r1, rs, rows = shard
+        world = len(self.active_devices)
+        tail = tuple(local.shape[1:])
+        if local.shape[0] != rs or not local.is_contiguous():
+            pad = local.new_zeros((rs,) + tail)
+            pad[: r1 - r0].copy_(local)
+            local = pad
+        full = local.new_empty((world * rs,) + tail)
+        dist.all_gather_into_tensor(full, local)
+        return full[:rows]
+
+    def rows_reduce_scatter(self, tensor: torch.Tensor, shard: tuple, contribution: bool = True):
+        """Sum the ranks' partial tensors (R rows, any trailing shape) into this rank's rows [r0, r1) of
+        tensor, in place; the other rows keep this rank's partial values"""
+        r0, r1, rs, rows = shard
+        world = len(self.active_devices)
+        t2 = tensor.view(rows, -1)
+        if not contribution:
+            t2.zero_()
+        wire = torch.bfloat16 if t2.dtype == torch.float32 and not _nccl_fp32 else t2.dtype
+        if world * rs == rows and wire == t2.dtype and t2.is_contiguous():
+            inp = t2
+        else:
+            inp = torch.zeros((world * rs, t2.shape[1]), dtype = wire, device = t2.device)
+            inp[:rows].copy_(t2)
+        out = torch.empty((rs, t2.shape[1]), dtype = wire, device = t2.device)
+        dist.reduce_scatter_tensor(out, inp)
+        t2[r0:r1].copy_(out[: r1 - r0])
+
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
         if _tp_count:
             self._cnt_all_reduce += 1

@@ -1306,6 +1306,24 @@ all-reduce. Changes the reduction order of the attention output, so outputs can 
 Measured on 3x R9700 (Qwen3.8-Flash-Next, MTP): the 12 attention broadcasts go away (-1.9 ms wait per forward),
 net -0.5 to -0.6 ms per decode step; WikiText-2 perplexity 4.8713 -> 4.8690 (+/- 0.030), i.e. unchanged.
 
+### `EXL3_TP_SPARSE_DRAFT` (default: `0`)
+
+MTP drafting with a TP target: the draft head uses a frequency-selected subset of the vocabulary of this
+many columns (`1` = 4096), held on the output device in the main process, so a draft token needs no TP
+dispatch. The subset columns are rebuilt by the ranks that own them when the subset changes.
+Verification still runs the full sharded head, so the output does not change; the subset only decides
+which tokens the drafter can propose. A probe/cost model decides at run time whether the subset or the
+full head is faster.
+
+### `EXL3_TP_SPARSE_REBENCH` (default: `64`)
+
+With `EXL3_TP_SPARSE_DRAFT`: the subset-vs-full decision is not taken from the load-time timings (which
+can fall into the start-up phase where every kernel runs slower). After this many drafting rounds both
+paths are timed again and only then is the mode decided. A result where the subset is not faster than
+the full head is implausible and is measured again at 4x the round count, up to 3 times; a non-positive
+break-even miss rate never switches the subset off. `0` disables the re-benchmark and decides from the
+load-time numbers.
+
 ## ROCm decode
 
 ### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)
@@ -1384,6 +1402,10 @@ wait, read and unpickle, and result send on the worker side, plus message sizes.
 ### `EXL3_TP_PLAN_DUMP` (default: unset)
 
 Path: write the TP plan (module placement and splits per rank) as JSON at load.
+
+### `EXL3_TP_SPARSE_DRAFT_LOG` (default: `0`)
+
+With `EXL3_TP_SPARSE_DRAFT`: print the sparse head's statistics every N drafting rounds.
 
 ### `EXL3_MOE_TRACE` (default: unset)
 

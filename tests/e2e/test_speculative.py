@@ -38,6 +38,10 @@ DRAFT_CASES = {
     "ngram-recurrent": ("recurrent", lambda dirs: ["-ngram", "2"], _REPEAT_TEXT),
     "hybrid": ("dense", lambda dirs: ["-hdt", str(HYBRID)], _RECITE_TEXT),
     "hybrid-mtp": ("mtp", lambda dirs: ["-mtp", "-hdt", str(HYBRID)], _RECITE_TEXT),
+    # Confidence-calibrated draft window (-dds): the MTP draft loop reads each step's confidence back and stops
+    # early, which the fixed-window cases never do (EXL3_MTP_DRAFT_PIPELINE changes how that readback runs)
+    "mtp-dds": ("mtp", lambda dirs: ["-mtp", "-dds", "-ndt", "6"], REFERENCE_TEXT),
+    "hybrid-mtp-dds": ("mtp", lambda dirs: ["-mtp", "-dds", "-ndt", "6", "-hdt", str(HYBRID)], _RECITE_TEXT),
     "hybrid-ngram-recurrent": ("recurrent", lambda dirs: ["-ngram", "2", "-hdt", str(HYBRID)], _RECITE_TEXT),
     # A recurrent (GDN) autoregressive drafter for a recurrent target of the same family: the draft runs a
     # token-by-token speculative pass on its own state pool and is settled by the verification

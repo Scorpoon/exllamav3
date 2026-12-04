@@ -1002,6 +1002,29 @@ class GatedResidual(Module):
     def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None):
         """Final-mixer form only: collapse the stream stack."""
         assert not self.use_combine, "site-form GatedResidual is consumed via mix()/apply_()"
+        # Row-sharded TP prefill (TransformerBlock._forward_rows): this rank's stream rows are current, the
+        # others are stale. Collapse the own rows and gather the collapsed output (and, for the MTP trunk
+        # tap, the stream rows), which ends the sharded region
+        shard = params.pop("hc_shard", None)
+        if shard is not None:
+            backend = params["backend"]
+            r0, r1, _, rows = shard
+            b, s, H, D = x.shape
+            xs = x.view(rows, H, D)[r0:r1].view(1, r1 - r0, H, D)
+            if self.key in params.get("export_state_norm_keys", ()):
+                hc_flush(params)
+                x = backend.rows_all_gather(xs.reshape(r1 - r0, H, D), shard).view(b, s, H, D)
+            else:
+                _, mixed = self._mix(xs, cached = False, params = params)
+                mixed = backend.rows_all_gather(mixed.view(r1 - r0, D), shard).view(b, s, D)
+                if params.get("_gr_export_next") is self:
+                    params.pop("_gr_export_next", None)
+                    states = params.get("export_states")
+                    if states is None:
+                        states = params["export_states"] = []
+                    states.append(mixed.to(torch.half, copy = True).clamp_(-65504.0, 65504.0))
+                dt = out_dtype or self.out_dtype
+                return mixed if dt is None else mixed.to(dt)
         # MTP trunk tap: models without a final norm export the PRE-collapse stream stack here
         # (flattened), the analog of the RMSNorm export hook
         if self.key in params.get("export_state_norm_keys", ()):

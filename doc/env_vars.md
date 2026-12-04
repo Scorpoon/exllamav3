@@ -1329,6 +1329,15 @@ load-time numbers.
 Qwen3.8-Flash-Next MTP input layer: the norm over the flattened hyper-connection streams runs as one
 `rms_norm` launch instead of eight torch ops per draft step. `0` restores the torch ops.
 
+### `EXL3_MTP_DRAFT_PIPELINE` (default: `0`)
+
+MTP drafting with a dynamic window (`draft_confidence`): instead of copying each draft step's confidence to the
+host before launching the next step, the loop stages it with a non-blocking copy and a pooled event, launches the
+next step and only then waits for the previous step's confidence. The device runs step k + 1 while the host decides
+whether step k ends the window. When the window ends early, the one step launched past it is discarded (its
+K/V lands past the drafter's valid length, inside the pages reserved for the round). The drafted tokens and the
+window are the same as without the switch. On 3x R9700 (TP, Qwen3.8-Flash-Next, six draft tokens) the draft
+phase of a round drops from ~3.55 to ~3.26 ms.
 
 ## ROCm decode
 

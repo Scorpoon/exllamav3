@@ -1297,6 +1297,15 @@ cross-queue waits that slow every kernel on gfx1201 (ROCm/TheRock#9297). `pg_gat
 per rank, all resident, and syncs them with a monotonic arrival counter instead of a grid sync. Same data
 movement, the output is unchanged.
 
+### `EXL3_TP_QSA_SPLIT` (default: `0`)
+
+Attention layers with a QSA indexer normally run whole on one rank under TP (the others wait at a
+broadcast). With this set they split by K/V head like plain attention; every rank with heads holds the
+whole indexer and selects the same blocks from the rank-identical residual, and the layer ends in the
+all-reduce. Changes the reduction order of the attention output, so outputs can differ in the last bits.
+Measured on 3x R9700 (Qwen3.8-Flash-Next, MTP): the 12 attention broadcasts go away (-1.9 ms wait per forward),
+net -0.5 to -0.6 ms per decode step; WikiText-2 perplexity 4.8713 -> 4.8690 (+/- 0.030), i.e. unchanged.
+
 ## ROCm decode
 
 ### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)

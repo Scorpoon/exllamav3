@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing_extensions import override
+import math
 import torch
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
@@ -12,6 +13,8 @@ from ..util.backend import QKV_SLICE
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
 import os
+# EXL3_TP_QSA_SPLIT=1: QSA layers split by K/V head under TP, the indexer replicated on every rank with heads
+_QSA_SPLIT = os.environ.get("EXL3_TP_QSA_SPLIT", "0") == "1"
 from .attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable, build_bc_attn, split_form, step_extras as _bc_step_extras, MAX_BSZ as _bc_max_bsz, MAX_QLEN as _bc_max_qlen, decode_slot_ok as _bc_slot_ok
 from .short_conv import assign_conv_tails, TailLayerState
 
@@ -1483,7 +1486,20 @@ class Attention(Module):
         channel_width = 1
         channels_to_split = self.num_kv_heads
         max_devices = None
-        if self.qsa_indexer is not None:
+        storage_d = 0
+        if self.qsa_indexer is not None and _QSA_SPLIT:
+            storage_d += self.qsa_indexer.storage_size()
+            # Replicated QSA cache planes live in full on every rank with heads (raw_k lives in
+            # sysmem when cl.sysmem is set, so only the VRAM-resident planes move from split to
+            # per-device storage)
+            for cl in self.cache_layers:
+                if hasattr(cl, "pooled_shape"):
+                    planes = math.prod(cl.pooled_shape) * torch.half.itemsize
+                    if not getattr(cl, "sysmem", False):
+                        planes += math.prod(cl.raw_k_shape) * torch.half.itemsize
+                    storage -= planes
+                    storage_d += planes
+        if self.qsa_indexer is not None and not _QSA_SPLIT:
             # QSA: the indexer's raw/pooled key planes and block selection are per token, and the
             # sparse decode path reads all heads of a query row, so the layer runs whole on one
             # rank (see MLAttention); the other ranks hold head-less stubs
@@ -1506,7 +1522,7 @@ class Attention(Module):
             key = self.key,
             channel_width = channel_width,
             channel_unit = "heads",
-            storage_per_device = 0,
+            storage_per_device = storage_d,
             storage_to_split = storage,
             overhead_per_device = overhead_d,
             overhead_to_split = overhead_s,
@@ -1641,7 +1657,8 @@ class Attention(Module):
 
         qsa_indexer = None
         if exported.get("qsa_indexer") is not None and num_kv_heads:
-            assert num_kv_heads == exported["num_kv_heads"], "QSA attention layers run whole on one device"
+            assert _QSA_SPLIT or num_kv_heads == exported["num_kv_heads"], \
+                "QSA attention layers run whole on one device (EXL3_TP_QSA_SPLIT=1 splits them)"
             qsa_indexer = _import("qsa_indexer")
 
         module = Attention(

@@ -678,11 +678,19 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
             heads = module.num_kv_heads
             first = getattr(module, "tp_kv_first", 0)
             total = getattr(module, "tp_kv_total", heads)
+            # QSA side planes are per token, not per head: every rank with heads holds a full copy
+            replicated = {id(x) for x in (getattr(layer, "raw_k", None), getattr(layer, "pooled", None)) if x is not None}
             for idx, t in enumerate([t for t in layer.get_archive_tensors() if t is not None]):
                 nbytes = t[0].numel() * t.element_size()
                 rows = PAGE_SIZE if t.dim() >= 2 and t.shape[1] == PAGE_SIZE else 1
                 lrb = nbytes // rows
-                if total != heads:
+                skip_write = False
+                if total != heads and id(t) in replicated:
+                    row_offset, crb = 0, lrb
+                    # Only the rank owning head 0 writes the replicated plane to avoid concurrent
+                    # duplicate writes to the same file range; every head rank still reads it back
+                    skip_write = (first != 0)
+                elif total != heads:
                     assert heads and lrb % heads == 0, \
                         f"cache rows of {module.key} do not split by kv head ({lrb} bytes, {heads} heads)"
                     unit = lrb // heads
@@ -693,7 +701,7 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
                     "cache_id": cache_id, "key": module.key, "idx": idx,
                     "slab_offset": pool.segments[i][0], "nbytes": nbytes, "rows": rows,
                     "local_row_bytes": lrb, "row_offset": row_offset, "canonical_row_bytes": crb,
-                    "dtype": str(t.dtype),
+                    "dtype": str(t.dtype), "skip_write": skip_write,
                 })
                 i += 1
     return out
@@ -745,6 +753,8 @@ class DiskRankWorker:
         mm = np.memmap(path, dtype = np.uint8, mode = "r+" if kind == "write" else "r",
                        offset = data_offset, shape = (self.image_size,))
         for seg in self.layout:
+            if kind == "write" and seg.get("skip_write"):
+                continue
             rows, lrb, crb = seg["rows"], seg["local_row_bytes"], seg["canonical_row_bytes"]
             image = mm[seg["image_offset"] : seg["image_offset"] + rows * crb].reshape(rows, crb)
             image = image[:, seg["row_offset"] : seg["row_offset"] + lrb]

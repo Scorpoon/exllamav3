@@ -1,8 +1,14 @@
 from __future__ import annotations
+from collections import deque
 from .generator import Generator
 from .job import Job
 import asyncio
+import os
+import threading
 import torch
+
+# EXL3_ASYNC_THREAD=1: run synchronous Generator work on a dedicated single-thread executor
+_ASYNC_THREAD = os.environ.get("EXL3_ASYNC_THREAD", "0") != "0"
 
 # Sentinel pushed to an AsyncJob's queue on cancellation so a consumer parked in queue.get() wakes up and
 # exits, rather than waiting forever for results that will no longer be produced
@@ -18,6 +24,22 @@ class AsyncGenerator:
         self.error = None
         self._closed = False
         self.condition = asyncio.Condition()
+        # Short-lived lock protecting pending enqueues/mutations handed off to the worker thread;
+        # never held across Generator.iterate() so the event loop stays responsive
+        self._op_lock = threading.Lock()
+        self._pending_enqueues = deque()
+        self._pending_muts = deque()
+        self.executor = None
+        if _ASYNC_THREAD:
+            from concurrent.futures import ThreadPoolExecutor
+            dev = torch.cuda.current_device() if torch.cuda.is_available() else None
+            def _init_thread():
+                if dev is not None:
+                    torch.cuda.set_device(dev)
+                from ..util.host_sampler import start as _host_sample
+                _host_sample("generator thread")
+            self.executor = ThreadPoolExecutor(max_workers = 1, thread_name_prefix = "exl3_iterate",
+                                               initializer = _init_thread)
         self.iteration_task = asyncio.create_task(self._run_iteration())
 
     async def _run_iteration(self):
@@ -30,13 +52,26 @@ class AsyncGenerator:
                     # While idle, continue the disk flush in steps (Generator.idle_work). Each step is short, so a
                     # new job waits for at most one step
                     while not (len(self.jobs) > 0 or self.iteration_task.cancelled()):
-                        if self.generator.has_idle_work():
+                        if self.executor is not None:
+                            idle = await asyncio.get_running_loop().run_in_executor(
+                                self.executor, self.generator.has_idle_work
+                            )
+                        else:
+                            idle = self.generator.has_idle_work()
+                        if self.jobs or self.iteration_task.cancelled():
+                            break
+                        if idle:
                             try:
                                 await asyncio.wait_for(self.condition.wait(), timeout = 0.25)
                             except asyncio.TimeoutError:
                                 pass
                             if not self.jobs:
-                                self.generator.idle_work()
+                                if self.executor is not None:
+                                    await asyncio.get_running_loop().run_in_executor(
+                                        self.executor, self.generator.idle_work
+                                    )
+                                else:
+                                    self.generator.idle_work()
                         else:
                             await self.condition.wait()
 
@@ -45,7 +80,10 @@ class AsyncGenerator:
                 # Delivery must never block: this single task serves every job, so waiting on one stalled
                 # consumer (e.g. a disconnected client that stopped draining its queue) would wedge the whole
                 # generator (issue #227).
-                results = self.generator.iterate()
+                if self.executor is not None:
+                    results = await asyncio.get_running_loop().run_in_executor(self.executor, self._iterate_step)
+                else:
+                    results = self.generator.iterate()
                 self.deliver_results(results)
 
                 # Yield back to the event loop so result consumers and cancellation requests can run between
@@ -64,10 +102,54 @@ class AsyncGenerator:
             # The cache contents are not known to be correct now: the disk tier must not keep them
             disk = getattr(self.generator, "disk_page_cache", None)
             if disk is not None:
-                disk.abort()
+                if self.executor is not None:
+                    await asyncio.get_running_loop().run_in_executor(self.executor, disk.abort)
+                else:
+                    disk.abort()
             for async_job in self.jobs.values():
                 async_job.put_result(e)
             self.jobs.clear()
+
+    def _drain_ops(self) -> list:
+        failed = []
+        with self._op_lock:
+            enqueues = list(self._pending_enqueues)
+            self._pending_enqueues.clear()
+            muts = list(self._pending_muts)
+            self._pending_muts.clear()
+        for j in enqueues:
+            self.generator.pending_jobs.append(j)
+            if self.generator.disk_page_cache is not None:
+                for seq in j.sequences:
+                    hashes = seq.page_hashes if seq.max_cached_pages is None else seq.page_hashes[:seq.max_cached_pages]
+                    self.generator.disk_page_cache.prefetch(hashes, self.generator.pagetable.access_serial)
+        for j, fn, args in muts:
+            if j not in self.generator.active_jobs and j not in self.generator.pending_jobs:
+                continue
+            try:
+                fn(*args)
+            except Exception as e:
+                try:
+                    self.generator.cancel(j)
+                except Exception:
+                    pass
+                failed.append({"job": j, "stage": "error", "error": e})
+        return failed
+
+    def _iterate_step(self):
+        failed = self._drain_ops()
+        if self.generator.num_remaining_jobs() == 0:
+            return failed
+        results = self.generator.iterate()
+        return failed + results if failed else results
+
+    def _enqueue_mut(self, job: Job, fn, args: tuple):
+        with self._op_lock:
+            self._pending_muts.append((job, fn, args))
+
+    def _has_pending_constrain(self, job: Job) -> bool:
+        with self._op_lock:
+            return any(j is job and fn == job.constrain_output_now for j, fn, _ in self._pending_muts)
 
     def deliver_results(self, results):
         """
@@ -107,7 +189,17 @@ class AsyncGenerator:
         assert job.job not in self.jobs
         self.jobs[job.job] = job
         try:
-            self.generator.enqueue(job.job)
+            if self.executor is not None:
+                # Prepare and validate synchronously (reads only immutable generator config and
+                # job_serial) so callers see enqueue errors immediately without blocking on an
+                # in-flight iterate(); the worker thread moves the job into pending_jobs before
+                # the next iterate()
+                job.job.prepare_for_queue(self.generator, self.generator.job_serial)
+                self.generator.job_serial += 1
+                with self._op_lock:
+                    self._pending_enqueues.append(job.job)
+            else:
+                self.generator.enqueue(job.job)
         except Exception:
             # A rejected job (e.g. too long for the cache) must not stay tracked: it would never produce a
             # result, and a non-empty job map keeps the iteration loop spinning instead of idling
@@ -140,7 +232,16 @@ class AsyncGenerator:
 
         # Release what the sync generator holds on the host (recurrent checkpoints, the CPU page cache
         # tier, pinned buffers) now: the failed jobs and their tracebacks can keep it reachable for a while
-        self.generator.close()
+        with self._op_lock:
+            self._pending_enqueues.clear()
+            self._pending_muts.clear()
+        ex = self.executor
+        if ex is not None:
+            self.executor = None
+            await asyncio.get_running_loop().run_in_executor(ex, self.generator.close)
+            ex.shutdown(wait = True)
+        else:
+            self.generator.close()
 
     async def cancel(self, job: AsyncJob):
         # Remove the underlying Job from the synchronous generator first so no new tokens are produced, then drop
@@ -153,7 +254,19 @@ class AsyncGenerator:
         # that produces nothing
         try:
             if self.error is None:
-                self.generator.cancel(job.job)
+                ex = self.executor
+                if ex is not None:
+                    with self._op_lock:
+                        if self._pending_muts:
+                            self._pending_muts = deque(m for m in self._pending_muts if m[0] is not job.job)
+                        was_pending = False
+                        if job.job in self._pending_enqueues:
+                            self._pending_enqueues.remove(job.job)
+                            was_pending = True
+                    if not was_pending and not self._closed:
+                        await asyncio.get_running_loop().run_in_executor(ex, self.generator.cancel, job.job)
+                else:
+                    self.generator.cancel(job.job)
         finally:
             if job.job in self.jobs:
                 del self.jobs[job.job]
@@ -203,7 +316,16 @@ class AsyncJob:
         call from any coroutine on the generator's event loop. Note that tokens already sampled by the
         shared iteration task but still queued for this consumer precede the injection in the stream.
         """
-        self.job.constrain_output_now(output)
+        if self.generator.executor is not None:
+            assert self.job.generator is not None, \
+                "Job must be enqueued before constraining output"
+            if isinstance(output, torch.Tensor):
+                assert output.dim() == 2 and output.shape[0] == 1, \
+                    "Forced token IDs must be a (1, S) tensor"
+                assert output.shape[-1] > 0, "Cannot constrain output to an empty token sequence"
+            self.generator._enqueue_mut(self.job, self.job.constrain_output_now, (output,))
+        else:
+            self.job.constrain_output_now(output)
 
     def set_sampler(self, sampler):
         """
@@ -211,19 +333,32 @@ class AsyncJob:
         generator's event loop, including the body of an `async for` over this job. Results already queued
         for this consumer were sampled before the change.
         """
-        self.job.set_sampler(sampler)
+        if self.generator.executor is not None:
+            self.generator._enqueue_mut(self.job, self.job.set_sampler, (sampler,))
+        else:
+            self.job.set_sampler(sampler)
 
     def set_filters(self, filters):
         """
         Replace the filters mid-generation; see Job.set_filters and set_sampler above.
         """
-        self.job.set_filters(filters)
+        if self.generator.executor is not None:
+            if self.job.forced_ids is not None or self.generator._has_pending_constrain(self.job):
+                raise ValueError("Cannot replace filters while a constrain_output_now() injection is still pending")
+            self.generator._enqueue_mut(self.job, self.job.set_filters, (filters,))
+        else:
+            self.job.set_filters(filters)
 
     def set_banned_strings(self, banned_strings):
         """
         Replace the banned strings mid-generation; see Job.set_banned_strings and set_sampler above.
         """
-        self.job.set_banned_strings(banned_strings)
+        if self.generator.executor is not None:
+            if self.job.generator is not None:
+                self.job._check_banned_strings([s.lower() for s in banned_strings or []])
+            self.generator._enqueue_mut(self.job, self.job.set_banned_strings, (banned_strings,))
+        else:
+            self.job.set_banned_strings(banned_strings)
 
     async def cancel(self):
         # Delegate cancellation to the wrapper so it can update both the sync generator queue and the async job map,

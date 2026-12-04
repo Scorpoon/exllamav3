@@ -1243,6 +1243,11 @@ the full head is implausible and is measured again at 4x the round count, up to 
 break-even miss rate never switches the subset off. `0` disables the re-benchmark and decides from the
 load-time numbers.
 
+### `EXL3_MTP_FUSED_GLUE` (default: `1` on ROCm, `0` on CUDA)
+
+Qwen3.8-Flash-Next MTP input layer: the grouped norm over the hyper-connection streams runs as one
+`rms_norm` launch with weight groups instead of eight torch ops per draft step. `0` restores the torch ops.
+
 ### `EXL3_GEMV_MR_FUSE_IN` (default: `0`), `EXL3_GEMV_MR_FUSE_IN_MAX_KB` (default: `8`)
 
 ROCm: the single-matrix RDNA multi-row GEMV (`exl3_gemv_mr_*`, m = 1..8) rotates its input inside the

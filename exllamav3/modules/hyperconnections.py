@@ -518,7 +518,9 @@ class GatedResidual(Module):
     {key}.input_mix_weight_up.weight and, for the site form, {key}.block_inject_weight.weight.
     """
 
-    FUSED_MAX_R = 8             # the fused decode pair; beyond this the tiled/Triton prefill path is cheaper
+    # The fused decode pair; beyond this the tiled/Triton prefill path is cheaper on CUDA. On ROCm the fused pair
+    # still wins at 9..32 rows (batched decode), EXL3_ROCM_GR_FUSED_MAX_R raises the limit there
+    FUSED_MAX_R = max(1, min(32, int(os.environ.get("EXL3_ROCM_GR_FUSED_MAX_R", "8")))) if ROCM else 8
     DECODE_FOLD_MAX_R = 8       # decode row counts where folding hc_apply into gr_mix beats the separate launch
 
     def __init__(

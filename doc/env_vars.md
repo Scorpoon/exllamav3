@@ -1137,6 +1137,26 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+## Tensor-parallel decode on ROCm
+
+### `EXL3_ROCM_MOE_EP` (default: `1`)
+
+ROCm: the RDNA MoE decode kernels also serve expert-parallel ranks (a rank that holds a contiguous slice
+of the experts). `0` keeps such ranks on the generic decode kernels, as before.
+
+### `EXL3_ROCM_MOE_SH_FUSED` (default: `1`)
+
+ROCm: when the shared expert runs as a fused one-expert launch (`EXL3_MOE_SHARED_COOP`), it is launched
+from the routed decode call, and routed + gated shared contribution are merged in one kernel instead of
+the shared expert's own call plus five torch ops. `0` restores the separate path.
+
+### `EXL3_MOE_DEC_ROWS` (default: `1` on ROCm, `0` on CUDA)
+
+Sizes the MoE decode scratch for the RDNA decode path, which rotates the gate and up inputs separately
+and needs twice the rows, and whose shared-expert fold (`EXL3_ROCM_MOE_SH_FOLD`) needs one output row per
+token after the routed slots. Without it (`0`, the old size) that path declines verify passes from 5 rows on
+and falls back to the slower kernels.
+
 ### `EXL3_TP_NO_COOP` (default: `0`)
 
 Tensor parallelism, native backend: launch the gather collectives (`pg_gather`, once per decode forward for

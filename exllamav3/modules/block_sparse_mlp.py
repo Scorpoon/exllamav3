@@ -46,6 +46,17 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
+# Per-expert assignment counts of the sorted prefill path from the argsort it already does (searchsorted over
+# the sorted ids) instead of a scatter_add_ histogram. The histogram's int64 atomics serialize on the
+# sentinel bucket that every pick outside a TP/CPU expert shard lands in (2/3 of all picks with three
+# ranks): 1.4-1.9 ms per layer at a 4096-token chunk vs ~13 us. Same counts. EXL3_MOE_SORTED_COUNT=0 restores
+# the histogram
+SORTED_COUNT = os.environ.get("EXL3_MOE_SORTED_COUNT", "1") != "0"
+# Per-expert DQ tier (experts past the fused kernel's row capacity): accumulate into the layer output with
+# index_select + add + index_copy_ instead of an atomic fp32 index_add_. A token picks an expert at most
+# once, so the indices of one call are unique and the result is the same fp32 add per element (bit-identical);
+# the atomics ran at ~25 GB/s on RDNA4 (600 rows x 2560: 218 vs 41 us). EXL3_MOE_DQ_ATOMIC=1 restores index_add_
+DQ_ATOMIC = os.environ.get("EXL3_MOE_DQ_ATOMIC", "0") != "0"
 
 @dataclass
 class FusedBuffers:
@@ -1355,8 +1366,13 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 # counts back to plan the tiers (one sync per layer), with the planning vectorized so the gap
                 # between the readback and the launches stays short
                 A = flat_expert_local.shape[0]
-                expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
-                expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
+                if SORTED_COUNT:
+                    bounds = torch.searchsorted(
+                        flat_expert_local[order], torch.arange(E + 2, dtype = flat_expert_local.dtype, device = y.device))
+                    expert_count = bounds[1:] - bounds[:-1]
+                else:
+                    expert_count = torch.zeros((E + 1,), dtype = torch.long, device = y.device)
+                    expert_count.scatter_add_(0, flat_expert_local, torch.ones_like(flat_expert_local))
                 fused_ok = self.fused_mode_buffers is not None
                 if fused_ok and num_tokens <= self.fused_rows:
                     expert_count_list = None
@@ -1716,7 +1732,11 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         current_state = mlp(expert_idx, current_state)
 
                     current_state.mul_(w)
-                    final_hidden_states.index_add_(0, top_x, current_state)
+                    if DQ_ATOMIC:
+                        final_hidden_states.index_add_(0, top_x, current_state)
+                    else:
+                        final_hidden_states.index_copy_(
+                            0, top_x, final_hidden_states.index_select(0, top_x).add_(current_state))
                     start = end
 
             final_hidden_states = final_hidden_states.reshape(eshape)

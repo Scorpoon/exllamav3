@@ -1287,6 +1287,66 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+## Profiling and measurement
+
+All of these are for measurement runs; with them unset the code paths are unchanged.
+
+### `EXL3_PROF` (default: `0`)
+
+Per-rank profiling hook around the TP forward call (`exllamav3/model/prof_hook.py`). `1`: CUDA events
+only, prints per rank the interval between forward calls, host time inside the call, GPU span and the
+GPU gap between calls. `2`: adds a torch.profiler trace. `3`: adds GPU time per `exllamav3_ext`
+function and the share of calls that found the GPU idle. `4`: adds GPU time per module class and the
+call sites of the collectives. Controlled by:
+
+- `EXL3_PROF_START` (default `150`): forward calls of the process before the window (must land in decode)
+- `EXL3_PROF_STEPS` (default `40`): calls in the window
+- `EXL3_PROF_EVERY` (unset: one window): repeat a window after skipping N calls (`0` = back to back)
+- `EXL3_PROF_DIR` (default: working directory): where traces and histograms go
+- `EXL3_PROF_METHODS` (`pkg.module:Class.method,...`): time further methods as rows of their own
+
+### `EXL3_PROBE` (default: `0`)
+
+With `EXL3_PROF`: once, right before the window, each rank times a tiny kernel (per-launch GPU cost), a
+64 MiB device copy and `gr_mix` on fresh tensors at the model's shape (`EXL3_PROBE_D`, default `2560`,
+`EXL3_PROBE_LR`, default `320`). A slow tiny kernel identifies a process in the slow start-up state.
+`EXL3_PROBE_DUP=1` runs each `gr_mix` of the window again before and after the real call into private
+buffers; `EXL3_PROBE_BURST=1` times 16 tiny kernels on the forward's stream and on a side stream every
+25th `gr_mix`. `EXL3_PROBE_MOE=1` times every routed MoE decode call and records its selections; the rank
+`EXL3_PROBE_MOE_DEV` (default `1`) then reports expert-usage skew and the per-rank load of contiguous vs
+usage-balanced placements (`EXL3_PROBE_MOE_E`, default `512` experts, `EXL3_PROBE_MOE_RANKS`, default
+`3`, `EXL3_PROBE_MOE_US_PER_SLOT`, default `5.0`, for the saving estimate).
+
+### `EXL3_TP_COUNT` (default: `0`), `EXL3_TP_NO_BARRIER` (default: `0`), `EXL3_TP_NO_REDUCE` (default: `0`)
+
+Native TP backend. `EXL3_TP_COUNT=1` logs the all-reduce and barrier counts per rank every 200 forward
+passes. `EXL3_TP_NO_BARRIER=1` skips the forward barrier only. `EXL3_TP_NO_REDUCE=1` skips all-reduces and
+barriers and passes the local partials through: the output is wrong; for timing the compute alone.
+
+### `EXL3_TP_SEND_STATS` (default: `0`)
+
+Cost of the TP command pipes per command function: pickling and pipe write on the parent side, idle
+wait, read and unpickle, and result send on the worker side, plus message sizes. Printed every
+`EXL3_TP_SEND_STATS_EVERY` (default `3000`) messages.
+
+### `EXL3_TP_PLAN_DUMP` (default: unset)
+
+Path: write the TP plan (module placement and splits per rank) as JSON at load.
+
+### `EXL3_MOE_TRACE` (default: unset)
+
+Directory: record the expert selection of every decode/verify MoE call with at most
+`EXL3_MOE_TRACE_ROWS` (default `16`) rows, for offline placement studies. Every rank writes its expert
+ranges; the rank holding expert 0 writes the selections every `EXL3_MOE_TRACE_FLUSH` (default `2048`)
+calls and at exit. One small device copy per MoE call.
+
+### `EXL3_HOST_SAMPLE` (default: unset)
+
+Directory: sample the Python stack of the generator thread every `EXL3_HOST_SAMPLE_US` (default `500`,
+minimum `100`) microseconds with wall-clock timestamps into `hostpy_<pid>.txt`. While sampling, the
+interpreter's switch interval is lowered to `EXL3_HOST_SAMPLE_SWITCH` seconds (default `0.0005`) so the
+sampler gets the GIL in time. Needs `EXL3_ASYNC_THREAD=1` (the worker thread starts the sampler).
+
 ## Debug
 
 ### `ROCPROFILER_REGISTER_ENABLED` (ROCm; set to `0` on import unless already set)

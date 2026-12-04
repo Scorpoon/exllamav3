@@ -19,6 +19,7 @@ _stream_hash_passes = int(os.environ.get("EXL3_TP_STREAM_HASH", "0") or "0")
 from ..util.misc import install_parent_death_signal
 from ..util.pinned_arena import PinnedArena
 from ..constants import PAGE_SIZE
+from ..util import send_stats as _send_stats
 
 
 def init_pg(device: int, active_devices: list[int], output_device: int, backend_args: dict, master: bool = False):
@@ -103,7 +104,7 @@ def mp_model_worker(
                 deadline = time.monotonic() + spin_recv_s
                 while not conn.poll(0) and time.monotonic() < deadline:
                     pass
-            msg = conn.recv()
+            msg = _send_stats.worker_recv(conn, device)
             if msg == "quit":
                 log_tp(device, f"Child worker exiting")
                 torch.cuda.synchronize()
@@ -113,7 +114,7 @@ def mp_model_worker(
             func, args = msg
             try:
                 result = func(local_context, *args)
-                conn.send(result)
+                _send_stats.worker_send(conn, result, device)
             except Exception as e:
                 tb = traceback.TracebackException.from_exception(e)
                 print("-" * 40)
@@ -1005,3 +1006,6 @@ class PseudoChild:
 
     def terminate(self, *args, **kwargs):
         pass
+
+from .prof_hook import wrap_forward
+mp_model_forward = wrap_forward(mp_model_forward)

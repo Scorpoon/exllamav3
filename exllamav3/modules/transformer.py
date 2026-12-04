@@ -144,6 +144,69 @@ class TransformerBlock(Module):
             hc_flush(params)
         return super().prepare_for_device(x, params)
 
+    def rows_ok(self) -> bool:
+        """Whether _forward_rows covers this block: both sites are GatedResidual sites on the fast prefill
+        mix, with nothing else touching the streams (post norms, residual scalars, a split attention device)"""
+        sites = [(self.attn, self.attn_hc), (self.mlp, self.mlp_hc)]
+        return (
+            all(sub is None or (isinstance(hc, GatedResidual) and hc.use_combine) for sub, hc in sites)
+            and any(sub is not None for sub, _ in sites)
+            and self.attn_post_norm is None and self.mlp_post_norm is None
+            and self.attn_resid_scalar is None and self.mlp_resid_scalar is None
+            and self.layer_scalar_f is None
+            and (self.attn is None or self.attn.device == self.device)
+        )
+
+    def _forward_rows(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None, shard: tuple):
+        """
+        Row-sharded tensor-parallel prefill (EXL3_TP_HC_SHARD). Every rank holds the whole stream stack but
+        keeps only rows [r0, r1) current: it mixes and updates those rows, gathers the normalized sublayer
+        input from all ranks, and takes only its rows of the sublayer output (the sublayer's closing
+        collective becomes a reduce-scatter, Module.tp_collect). The communication volume equals the
+        all-reduce it replaces; the hyperconnection work drops to one share per rank.
+        """
+        backend = params["backend"]
+        r0, r1, _, rows = shard
+        b, s, H, D = x.shape
+        xs = x.view(rows, H, D)[r0:r1].view(1, r1 - r0, H, D)
+
+        export_state = params.get("export_state_layers")
+        instance = params.get("layer_instance", 0)
+        export_state = export_state and (
+            (self.layer_idx in export_state and instance == 0) or (self.layer_idx, instance) in export_state
+        )
+
+        for sub, hc, norm, is_attn in ((self.attn, self.attn_hc, self.attn_norm, True), (self.mlp, self.mlp_hc, self.mlp_norm, False)):
+            if sub is None:
+                continue
+            post, comb, y, normed = hc.mix_norm(xs, params, norm)
+            if norm and not normed:
+                y = norm.forward(y, params, out_dtype = torch.half)
+            else:
+                y = y.half()
+            y = backend.rows_all_gather(y.view(r1 - r0, -1), shard).view(b, s, -1)
+            backend.row_shard = shard
+            try:
+                y = sub.forward(y, params)
+            finally:
+                backend.row_shard = None
+            if is_attn and params.get("prefill") and not export_state:
+                return x
+            y = y.view(rows, -1)[r0:r1].view(1, r1 - r0, -1)
+            xs = hc.apply_(xs, y, post, comb, params)
+
+        if export_state:
+            hc_flush(params)
+            states = params.get("export_states")
+            if not states:
+                states = params["export_states"] = []
+            x_ = self.attn_hc.export_state(xs) if hasattr(self.attn_hc, "export_state") else xs.mean(dim = 2)
+            x_ = x_.half() if x_.dtype != torch.half else x_.clone()
+            x_.clamp_(-65504.0, 65504.0)
+            states.append(backend.rows_all_gather(x_.view(r1 - r0, -1), shard).view(b, s, -1))
+
+        return to2(x, out_dtype, self.out_dtype)
+
     @override
     def forward(
         self,
@@ -151,6 +214,10 @@ class TransformerBlock(Module):
         params: dict,
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
+
+        shard = params.get("hc_shard")
+        if shard is not None:
+            return self._forward_rows(x, params, out_dtype, shard)
 
         # Layers whose output state a drafter reads: layer indexes (the first instance), or (layer, instance)
         # pairs on models that run layers more than once

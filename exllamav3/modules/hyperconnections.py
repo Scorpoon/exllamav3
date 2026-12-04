@@ -21,6 +21,9 @@ _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 # (gated_residual_triton.py) and fold the previous site's apply_ into the next mix;
 # 0 forces the deterministic int8 gr_mix_tiled path even on single GPU
 _gr_mix_fast_enable = os.environ.get("EXL3_GR_MIX_FAST", "1") != "0"
+# EXL3_TP_GR_MIX_FAST=1: the prefill fast path (Triton) on tensor-parallel ranks as well. The ranks replicate the
+# gated residual, and on identical GPUs the same kernels give the same bits on every rank
+_gr_mix_fast_tp = os.environ.get("EXL3_TP_GR_MIX_FAST", "0") == "1"
 # EXL3_ROCM_GR_DECODE=1: on ROCm too, fold a decode site's residual update into the next site's gr_mix (see hc_mix.cu)
 _rocm_gr_decode = os.environ.get("EXL3_ROCM_GR_DECODE", "0") == "1"
 
@@ -657,7 +660,7 @@ class GatedResidual(Module):
     def _use_fast_mix(self, params: dict | None) -> bool:
         """Non-TP prefill fast path (fp16 Tensor-Core Triton kernels); TP keeps the deterministic
         int8 gr_mix_tiled path so replicated routing stays bit-identical across GPUs."""
-        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params)
+        return _gr_mix_fast_enable and self.tiled and (params is None or "backend" not in params or _gr_mix_fast_tp)
 
     def _mix(self, streams: torch.Tensor, cached: bool = True, params: dict | None = None):
         """streams (b, s, H, D) fp32 -> (post (R, H) fp32 or None, mixed (R, D) half).

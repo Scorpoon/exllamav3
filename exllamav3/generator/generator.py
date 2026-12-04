@@ -36,12 +36,28 @@ from ..util import profile_opt
 # (launch-all-samplers, one pinned stage, one synchronize) path
 _NO_BATCH_READBACK = False
 
+# EXL3_MTP_DRAFT_PIPELINE=1: the MTP draft loop with a dynamic window reads each step's confidence back through a
+# non-blocking copy and an event, and launches the next step before waiting on it, so the device runs step k + 1
+# while the host decides whether step k ends the window. A window that ends early discards the one step launched
+# past it; the drafted tokens and the window are the same as without the switch
+_MTP_DRAFT_PIPELINE = os.environ.get("EXL3_MTP_DRAFT_PIPELINE", "0") == "1"
+
+# EXL3_GDN_REWIND_DEFER=1: the target's recurrent-state rewinds after a verification pass (rejected drafts, and the
+# normalizing rewind(0) of a full accept) are queued instead of run on the spot, and settled just before the next
+# target forward, or earlier when anything else is about to touch the state (job completion or requeue, cancel,
+# clear_queue, a drafter that reads the target's state). The host work of the rewind then overlaps the device's
+# draft phase instead of sitting between the verification sync and the first draft step. Same rewinds, same order
+_GDN_REWIND_DEFER = os.environ.get("EXL3_GDN_REWIND_DEFER", "0") == "1"
+
 class Generator:
 
     # Sparse drafting head and its per-round flag (set up in the constructor when enabled; class-level
     # defaults keep iterate() valid on stubbed instances)
     sparse_head = None
     _sparse_flag = False
+
+    # Deferred target recurrent-state rewinds (EXL3_GDN_REWIND_DEFER): (state, num_tokens) in issue order
+    _pending_rewinds = ()
 
     def __init__(
         self,
@@ -655,6 +671,7 @@ class Generator:
         Abort all active and pending jobs
         """
 
+        self._settle_rewinds()
         num_jobs = self.num_remaining_jobs()
         for job in self.active_jobs + self.pending_jobs:
             job.deallocate_pages()
@@ -714,6 +731,7 @@ class Generator:
         block tables still depend on the current physical page ordering.
         """
 
+        self._settle_rewinds()
         num_jobs = self.num_remaining_jobs()
 
         if job in self.pending_jobs:
@@ -1149,6 +1167,11 @@ class Generator:
 
 
     def recurrent_checkpoint(self):
+        # Checkpoints (regular and rolling) stash the state on page boundaries: settle deferred rewinds first
+        if self._pending_rewinds and any(
+            job.sequences and job.sequences[0].kv_position % PAGE_SIZE == 0 for job in self.active_jobs
+        ):
+            self._settle_rewinds()
         for job in self.active_jobs:
             job.maybe_stash_recurrent(self.recurrent_cache)
             job.update_rolling_checkpoint()
@@ -1373,8 +1396,20 @@ class Generator:
                 offsets = [job.alt_rope_offset for job in self.active_jobs if job.is_prefill_done()]
                 if any(offsets):
                     kv_positions = kv_seqlens + torch.tensor(offsets, dtype = kv_seqlens.dtype)
+            self._settle_rewinds()
             target_states = [job.recurrent_state.target for job in self.active_jobs if job.is_prefill_done()] \
                 if self.target_recurrent else None
+        # Pipelined confidence readback (EXL3_MTP_DRAFT_PIPELINE): the step whose confidence is in flight
+        pipe = _MTP_DRAFT_PIPELINE and cal is not None and not block
+        pending = None
+        conf_stage = self._staging("draft_conf_pipe", batch_size, window, dtype = torch.float) if pipe else None
+        # Without a sync per step, a pinned buffer refilled for the next step can overtake the asynchronous upload
+        # of the step still queued (HIP reads the host memory when the stream reaches the copy): every step reads
+        # its own row of K/V lengths, filled before the first launch
+        step_seqlens = None
+        if pipe and not target_kv:
+            step_seqlens = self._staging("draft_cache_seqlens_steps", window, batch_size)
+            step_seqlens.copy_(cache_seqlens.view(1, -1) + torch.arange(window, dtype = torch.int32).view(-1, 1))
         for idx in range(1 if block else window):
             params = {
                 "target_hidden": temp_hidden,
@@ -1382,7 +1417,7 @@ class Generator:
                 "attn_mode": "flash_attn",
                 "block_table": block_index,
                 "cache": self.cache if target_kv else self.draft_cache,
-                "cache_seqlens": kv_seqlens if target_kv else cache_seqlens,
+                "cache_seqlens": kv_seqlens if target_kv else (step_seqlens[idx] if step_seqlens is not None else cache_seqlens),
                 "draft_step": idx,   # heads specialized per depth pick their head from this
                 "sparse_head": self._sparse_flag,
             }
@@ -1425,6 +1460,25 @@ class Generator:
                     if window == 0:
                         return None
                 break
+            if pipe and draft_conf is not None:
+                # Stage this step's confidence, then settle the previous step's while this one runs
+                col = conf_stage[:, idx:idx + 1]
+                col.copy_(draft_conf.float().view(batch_size, 1), non_blocking = True)
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream(draft_conf.device))
+                if pending is not None:
+                    pidx, pcol, pev = pending
+                    pev.synchronize()
+                    c = pcol.clone()
+                    conf_cols.append(c)
+                    est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if pidx + 1 < window and max(reach) < cal.confidence:
+                        window = pidx + 1
+                        pending = None
+                        break
+                pending = (idx, col, ev)
+                continue
             if cal is not None and draft_conf is not None:
                 c = draft_conf.float().cpu()
                 conf_cols.append(c)
@@ -1433,6 +1487,11 @@ class Generator:
                 if idx + 1 < window and max(reach) < cal.confidence:
                     window = idx + 1
                     break
+        if pending is not None:
+            # The last step of a window that ran to its end: its confidence is only labelled, never a stop
+            pidx, pcol, pev = pending
+            pev.synchronize()
+            conf_cols.append(pcol.clone())
         self.draft_ids_pinned[:batch_size, :window].copy_(torch.cat(draft_cols, dim = 1)[:, :window])
 
         if conf_cols and len(conf_cols) == window:
@@ -1781,6 +1840,25 @@ class Generator:
             set_moe_cpu_hot(config, text = False, draft = True)
 
 
+    def _rewind_target(self, state, num_tokens: int):
+        """Rewind a target recurrent state now, or queue it (EXL3_GDN_REWIND_DEFER)"""
+        if _GDN_REWIND_DEFER:
+            if not self._pending_rewinds:
+                self._pending_rewinds = []
+            self._pending_rewinds.append((state, num_tokens))
+        else:
+            state.rewind(num_tokens)
+
+
+    def _settle_rewinds(self):
+        """Run the queued target recurrent-state rewinds, in the order they were issued"""
+        pending = self._pending_rewinds
+        if pending:
+            self._pending_rewinds = ()
+            for state, num_tokens in pending:
+                state.rewind(num_tokens)
+
+
     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
 
         # Get shape of active batch
@@ -1872,6 +1950,7 @@ class Generator:
         # Recurrent models carry mutable state beside the K/V cache; pass one state object per compact batch job so
         # the model can advance or rewind it consistently with accepted draft tokens.
         batch_states = None
+        self._settle_rewinds()
         if self.target_recurrent:
             batch_states = [job.recurrent_state.target for job in batch_jobs]
 
@@ -1952,7 +2031,7 @@ class Generator:
 
             # Rewind recurrent states
             if batch_states_ is not None:
-                batch_states_[j_].rewind(num_rejected)
+                self._rewind_target(batch_states_[j_], num_rejected)
 
             # Rewind cache position (draft model cache layout is always the same as target)
             for seq_ in job_.sequences:
@@ -2179,7 +2258,7 @@ class Generator:
 
                 # Make sure outgoing state is valid if entire draft was accepted
                 if batch_states and draft_tokens is not None and rejected == 0:
-                    batch_states[j].rewind(0)
+                    self._rewind_target(batch_states[j], 0)
 
                 # Record per-round draft stats. Skip abandoned windows (banned-string rewind);
                 # checkpoint-boundary truncations are rare enough to count as ordinary rejections.
@@ -2306,6 +2385,8 @@ class Generator:
         # Requeued recurrent jobs may stash the last checkpoint first so the next queued job can resume from cached
         # recurrent state.
         num_jobs = self.num_remaining_jobs()
+        if completed_jobs or requeuing_jobs:
+            self._settle_rewinds()
         for job in completed_jobs + requeuing_jobs:
             if job in requeuing_jobs and self.recurrent_cache is not None:
                 job.maybe_stash_recurrent(self.recurrent_cache, PAGE_SIZE)

@@ -154,8 +154,13 @@ class Qwen4ExpMTPInputLayer(Module):
         h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
 
         # Token embedding via the attached model (output rank's embedding module runs in this process)
+        # A sparse draft head hands back the token's embedding row with the id (also under TP, where the
+        # lookup would otherwise be one more embedding call per draft token)
         attached = self.attached_model()
-        if not attached.loaded_tp:
+        draft_emb = params.get("draft_embedding")
+        if draft_emb is not None and tuple(draft_emb.shape[:-1]) == tuple(x.shape):
+            emb = draft_emb.half()
+        elif not attached.loaded_tp:
             emb = attached.modules[0].forward(x, params, out_dtype = torch.half)
         else:
             emb_mod = attached.tp_output_rank_modules()[0]

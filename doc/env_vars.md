@@ -1224,6 +1224,14 @@ ordered by their own stage counters, so the barrier is not required for correctn
 saves one spin-kernel launch per rank per pass. Set to `0` to restore the barrier (one aligned
 sync point per pass at the cost of a small amount of GPU spin time).
 
+### `EXL3_ASYNC_THREAD` (default: `0`)
+
+`AsyncGenerator` runs synchronous `Generator` work (`iterate()`, `cancel()`, `idle_work()`, `close()`) on
+one dedicated single-thread executor instead of on the event loop, so the server's HTTP work no longer sits
+between two iterations and concurrent `enqueue()`/`cancel()`/setter calls never block the event loop while
+a step is in flight. Queued enqueues and job mutations are drained on the worker thread right before the
+next `iterate()`. Output is unchanged. With `EXL3_HOST_SAMPLE` set, the worker thread is the one sampled.
+
 ### `EXL3_TP_NO_FP16_WIRE` (default: `0`)
 
 The native backend's CPU-assisted all-reduce moves fp16 payloads over an fp16 wire when the CPU

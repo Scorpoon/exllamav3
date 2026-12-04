@@ -1220,6 +1220,11 @@ all-reduce. Changes the reduction order of the attention output, so outputs can 
 Measured on 3x R9700 (Qwen3.8-Flash-Next, MTP): the 12 attention broadcasts go away (-1.9 ms wait per forward),
 net -0.5 to -0.6 ms per decode step; WikiText-2 perplexity 4.8713 -> 4.8690 (+/- 0.030), i.e. unchanged.
 
+### `EXL3_TP_REWIND_ASYNC` (default: `0`)
+
+Recurrent (GDN) state rewind after a rejected draft is sent to the ranks as a deferred command: no round
+trip, the acknowledgements are collected before the next dispatch. Output is unchanged.
+
 ### `EXL3_TP_SPARSE_DRAFT` (default: `0`)
 
 MTP drafting with a TP target: the draft head uses a frequency-selected subset of the vocabulary of this

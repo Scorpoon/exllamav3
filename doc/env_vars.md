@@ -1287,6 +1287,16 @@ window (e.g. `4`) catches it with no wake cost, at the price of one busy core pe
 window. `0` disables the spin. Mostly useful on hosts where TP profiling shows a large stagger
 between the main process and child workers reaching their first kernel launch.
 
+### `EXL3_TP_NO_COOP` (default: `0`)
+
+Tensor parallelism, native backend: launch `pg_gather` (once per decode forward for the logits) as an
+ordinary kernel instead of a cooperative launch (`pg_gather_small` is a single block with no grid sync and
+always launches as an ordinary kernel). On ROCm every cooperative launch goes to the runtime's separate
+cooperative HW queue, so each gather makes the stream's queue and that queue wait on each other, the
+cross-queue waits that slow every kernel on gfx1201 (ROCm/TheRock#9297). `pg_gather` runs at most one block
+per rank, all resident, and syncs them with a monotonic arrival counter instead of a grid sync. Same data
+movement, the output is unchanged.
+
 ## Profiling and measurement
 
 All of these are for measurement runs; with them unset the code paths are unchanged.

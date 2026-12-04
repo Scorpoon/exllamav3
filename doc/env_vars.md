@@ -1187,6 +1187,14 @@ the fused form would take twice, fused into a scratch output and then the two-ke
 real output, compares both bit for bit and logs mismatches (and a count every 20000 calls). The model
 output is that of the two-kernel form. It synchronizes after every call, so it is slow.
 
+### `EXL3_MOE_DEC_FUSE_IN` (default: `0`)
+
+ROCm: the RDNA routed-MoE decode op (`exl3_rocm_moe_decode`) runs in two launches instead of four. The
+gate|up and down dot kernels rotate their own input into LDS (gate|up from the token's row, down from
+silu(gate) * up), with the same per-wave split-K rule as `EXL3_GEMV_MR_FUSE_IN`. This replaces
+`exl3_moe_dec_had_gu` and `exl3_moe_dec_had_act` with the same code on the same values, so the output is
+bit-identical.
+
 ## Profiling and measurement
 
 All of these are for measurement runs; with them unset the code paths are unchanged.

@@ -33,6 +33,13 @@ _tp_no_reduce = os.environ.get("EXL3_TP_NO_REDUCE", "0") != "0"
 _tp_no_barrier = os.environ.get("EXL3_TP_NO_BARRIER", "0") != "0"
 _tp_count = os.environ.get("EXL3_TP_COUNT", "0") != "0"
 _tp_count_window = 200
+# EXL3_TP_RCCL_MIN_KB=<n>: native backend only. All-reduces and broadcasts of at least n KiB (prefill-sized payloads) go through a
+# torch.distributed NCCL/RCCL process group the GPU ranks join at startup instead of the CPU-assisted reduce, which
+# tops out near 10 GB/s on three PCIe5 GPUs where the library's ring reaches ~30 GB/s. 0 (default) = off: every
+# reduce stays native. Smaller reduces (decode) always stay native. Not bit-identical: the ring sums fp16 payloads
+# in fp16 across ranks (the CPU path accumulates in fp32 and rounds once); fp32 payloads go over a bf16 wire like
+# the CPU path unless EXL3_TP_NCCL_FP32=1
+_tp_rccl_min = int(os.environ.get("EXL3_TP_RCCL_MIN_KB", "0")) * 1024
 
 if _tp_no_reduce or _tp_no_barrier or _tp_count:
     _tp_active = []
@@ -283,6 +290,23 @@ class TPBackendNative:
         self.master = master
         self.cpu = cpu
         self.cpu_is_pinned = False
+        self.rccl = False
+        if not cpu and device >= 0 and _tp_rccl_min > 0:
+            self.rccl = True
+            rank = active_devices.index(device)
+            log_tp(device, f"RCCL init (all-reduces >= {_tp_rccl_min} bytes): world_size {len(active_devices)}, rank {rank}")
+            dist.init_process_group(
+                "nccl",
+                rank = rank,
+                world_size = len(active_devices),
+                init_method = init_method,
+                device_id = torch.device(f"cuda:{device}"),
+            )
+            # The first collective initializes the communicator lazily (slow): do it here, outside any forward pass
+            x = torch.ones((8,), device = device)
+            dist.all_reduce(x)
+            torch.cuda.synchronize(device)
+            log_tp(device, f"RCCL ready")
         # EXL3_TP_COUNT call counters, per rank process (see the flags at module top)
         self._cnt_all_reduce = 0
         self._cnt_fwd_barrier = 0
@@ -419,7 +443,11 @@ class TPBackendNative:
             ext.pg_init_context(self.ptr_g)
 
 
+
     def close(self):
+        if self.rccl:
+            dist.destroy_process_group()
+            self.rccl = False
 
         if not self.cpu:
             log_tp(self.device, f"Host unregister G")
@@ -464,6 +492,15 @@ class TPBackendNative:
 
 
     def broadcast(self, tensor: torch.Tensor, src_device: int):
+        # Large broadcasts (a prefill chunk's stream stack from the PLE owner) over the RCCL group: a plain
+        # copy, so bit-identical. Every rank sees the same shape and takes the same path
+        if self.rccl and tensor.numel() * tensor.element_size() >= _tp_rccl_min:
+            t = tensor if tensor.is_contiguous() else tensor.contiguous()
+            dist.broadcast(t, src = self.active_devices.index(src_device))
+            if t is not tensor:
+                tensor.copy_(t)
+            return
+
         if tensor.numel() * tensor.element_size() <= 2048:
             ext.pg_broadcast_ll(
                 self.ptr_g,
@@ -495,6 +532,21 @@ class TPBackendNative:
             self._cnt_all_reduce += 1
         if _tp_no_reduce:
             # Benchmark pass: the local partial stays in the tensor (in-place contract kept)
+            return
+        # Every rank reduces a tensor of the same shape and dtype, so all of them take the same path
+        if self.rccl and tensor.numel() * tensor.element_size() >= _tp_rccl_min:
+            if not contribution:
+                tensor.zero_()
+            if tensor.dtype == torch.float32 and not _nccl_fp32:
+                temp = tensor.to(torch.bfloat16)
+                dist.all_reduce(temp)
+                tensor.copy_(temp)
+            elif not tensor.is_contiguous():
+                temp = tensor.contiguous()
+                dist.all_reduce(temp)
+                tensor.copy_(temp)
+            else:
+                dist.all_reduce(tensor)
             return
         # if tensor.numel() * 2 < MAX_CPU_REDUCE:
         ext.pg_all_reduce_cpu(

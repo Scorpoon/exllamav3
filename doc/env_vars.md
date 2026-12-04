@@ -1187,6 +1187,10 @@ falls behind: three or more ranks (multiple adds per chunk), PCIe 5.0 links, and
 AVX2. Set to `1` to force the single-threaded accumulate. Decode-size reduces are always
 single-threaded.
 
+### `EXL3_TP_RCCL_MIN_KB` (default: `0`)
+
+Native backend only. All-reduces and broadcasts of at least this many KiB go through a `torch.distributed` NCCL (RCCL on ROCm) process group that the GPU ranks join when the backend starts, instead of the CPU-assisted reduce. Smaller reduces, which covers all of decode, stay on the CPU-assisted path. `0` turns it off. With three R9700 GPUs on PCIe 5, the CPU-assisted reduce reaches about 10 GB/s on prefill-sized payloads, while the library ring reaches about 30 GB/s: a 4096 x 2560 fp16 reduce takes 2.1 ms on the CPU path and 0.72 ms over RCCL. Every prefill reduce of a chunk of 256 rows or more is above 1 MiB, so any threshold from 64 to 1024 behaves the same there. The broadcasts this moves are the stream stack that the rank holding the PLE layer sends after it (84 MB at a 4096-token chunk, 20 to 45 ms over the shared-memory ring); a broadcast is a copy, so that part is bit-identical. The reduces are not bit-identical. The ring adds fp16 payloads in fp16 across the ranks, where the CPU path accumulates in fp32 and rounds once. fp32 payloads go over a bf16 wire as on the CPU path, unless `EXL3_TP_NCCL_FP32=1`. The process group costs about 140 MiB of VRAM per GPU.
+
 ### `EXL3_TP_SPIN_RECV` (default: `0`)
 
 Milliseconds each tensor-parallel child worker hot-polls its command pipe after finishing a

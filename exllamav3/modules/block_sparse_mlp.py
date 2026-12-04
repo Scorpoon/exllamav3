@@ -74,6 +74,10 @@ _routing_check = os.environ.get("EXL3_TP_ROUTING_CHECK", "0") != "0"
 # Shared expert as a one-expert fused decode launch (see BC_BlockSparseMLP::sh_coop); 0 keeps the
 # three-launch BC_GatedMLP graph
 _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
+# EXL3_ROCM_MOE_SH_FOLD=1 (ROCm): the shared expert's slice is folded into the routed decode launches on every
+# rank (BC_BlockSparseMLP::sh_fold), so under TP it splits across ranks in 128-channel units instead of sitting
+# whole on one
+_moe_sh_fold = os.environ.get("EXL3_ROCM_MOE_SH_FOLD", "0") != "0" and torch.version.hip is not None
 
 # Router types whose selection runs entirely on the deterministic ext paths (routing_gemm.cu +
 # fixed-order top-k with FMA-only activations), so under tensor parallelism every rank can route
@@ -605,13 +609,16 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # The RDNA decode path (run_bszN_rdna) rotates gate and up input separately: 2 * bszn_rows rows of scratch,
         # without which it declines from 5 rows on (EXL3_MOE_DEC_ROWS=0: the old size; default on ROCm only, CUDA
+        # has no such path). Its shared-expert fold (EXL3_ROCM_MOE_SH_FOLD) writes one output row per token after
+        # the routed slots, so the output scratch takes MAX_BSZN rows more, without which the fold declines at 8 rows
         _dec_rows = os.environ.get("EXL3_MOE_DEC_ROWS")
         _dec_rows = _dec_rows != "0" if _dec_rows is not None else torch.version.hip is not None
         hid_rows = 2 * bszn_rows if _dec_rows else bszn_rows
         temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, hid_rows), Hi), torch.half, "moe1_temp_hidden")
         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
         temp_activa = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH, bszn_rows), I), torch.half, "moe1_temp_activa")
-        temp_output = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH, bszn_rows), Ho), torch.float, "moe1_temp_output")
+        out_rows = bszn_rows + MAX_BSZN if _dec_rows else bszn_rows
+        temp_output = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH, out_rows), Ho), torch.float, "moe1_temp_output")
 
         yh = temp_hidden[:bszn_rows].view(bszn_rows, 1, Hi)
         interm_g = temp_interm[:bszn_rows].view(bszn_rows, 1, I)
@@ -1929,7 +1936,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         tpa_list = [tpa]
         if self.shared_experts:
             sh = self.shared_experts.make_tp_allocation(options)
-            if self.shared_coop_ok():
+            if self.shared_coop_ok() and not _moe_sh_fold:
                 for t in sh:
                     t.max_devices = 1
             tpa_list += sh

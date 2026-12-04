@@ -1150,6 +1150,46 @@ ROCm: when the shared expert runs as a fused one-expert launch (`EXL3_MOE_SHARED
 from the routed decode call, and routed + gated shared contribution are merged in one kernel instead of
 the shared expert's own call plus five torch ops. `0` restores the separate path.
 
+### `EXL3_ROCM_MOE_SH_DEC` (default: `0`)
+
+ROCm: with `EXL3_ROCM_MOE_SH_FUSED`, run the shared expert through the RDNA decode op
+(`exl3_rocm_moe_decode`, one expert per token at weight 1, its own bit width and pointer tables, reusing
+the routed decode scratch) instead of its fused one-expert coop launch. Under tensor parallelism the
+shared expert sits whole on one rank per layer, and at decode sizes its coop launch is the largest
+single cause of that rank arriving late at the next all-reduce. Different kernels from the coop path,
+so the output is not bit-identical to it. Gated SiLU shared experts without biases only; anything else
+keeps the coop launch. Measured on 3x R9700 (Qwen3.8-Flash-Next 4.18bpw, with `EXL3_GEMV_MR_FUSE_IN` and
+`EXL3_MOE_DEC_FUSE_IN`): no draft 13.5-13.7 -> 12.6 ms interval; MTP 22.9 -> 20.6-20.8 ms/step. Decode-path
+WikiText-2 perplexity (2940 tokens fed in chunks of 1 / 5): 3.7228 -> 3.7056 / 3.7240 -> 3.7158, paired NLL
+difference -0.005 +/- 0.003 / -0.002 +/- 0.003, i.e. unchanged; per-token differences match those between
+chunk sizes 1 and 5 of the default path.
+
+### `EXL3_ROCM_MOE_SH_FOLD` (default: `0`)
+
+ROCm, with `EXL3_MOE_DEC_FUSE_IN`: fold the shared expert into the two launches of the RDNA routed-MoE
+decode op (`exl3_rocm_moe_decode_fold`) as extra slots at its own bit width (integer 2 to 8 bits),
+gated by `sigmoid(y . gate_w)` inside the down launch's grouped reduce, so its own launches and the merge
+kernel go away. Under tensor parallelism the shared expert then splits across ranks in 128-channel units
+(instead of sitting whole on one rank, `EXL3_MOE_SHARED_COOP`), each rank folds its slice, and the
+all-reduce completes the sum, which removes the per-layer imbalance of one rank carrying the whole shared
+expert. Takes precedence over `EXL3_ROCM_MOE_SH_DEC`; calls outside its bounds take the unfolded path.
+Different summation from the other paths, so the output is not bit-identical to them. Measured on 3x R9700
+(Qwen3.8-Flash-Next 4.18bpw, on top of `EXL3_ROCM_MOE_SH_DEC`): no draft 12.5 -> 12.0 ms interval; MTP
+21.4 -> 20.2 ms/step (mean over prompts, normal state); decode-path WikiText-2 perplexity 3.7264 / 3.7222
+(chunks 1 / 5) against 3.7228 / 3.7240 for the default path, i.e. unchanged.
+
+### `EXL3_ROCM_MOE_FOLD_DN` (default: `1`)
+
+ROCm, with `EXL3_ROCM_MOE_SH_FOLD`: shorten the down launch of the folded decode op. The gate|up launch
+computes each token's shared gate `sigmoid(y . gate_w)` once and counts this rank's picks; the down
+launch then reads the gate instead of every wave of every shared-expert block recomputing it, the blocks
+of picks held by other ranks exit at once instead of writing zero rows through the arrival counters, and
+the grouped reduce leaves those rows out and issues a token's row loads together. Bit-identical (the
+gate is the same code on the same values, and the left-out rows only ever added +0.0 to a sum started
+at +0.0). `0` restores the previous down launch. Measured on 3x R9700 (Qwen3.8-Flash-Next 4.18bpw, TP,
+service settings): down launch 47 -> 35 us per layer at 5 rows; forward 11.55 -> 11.47 ms (1 row),
+17.60 -> 17.09 ms (5 rows), 20.55 -> 19.76 ms (7 rows).
+
 ### `EXL3_MOE_DEC_ROWS` (default: `1` on ROCm, `0` on CUDA)
 
 Sizes the MoE decode scratch for the RDNA decode path, which rotates the gate and up inputs separately

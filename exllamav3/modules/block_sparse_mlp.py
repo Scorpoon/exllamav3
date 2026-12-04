@@ -18,6 +18,7 @@ from .block_sparse_mlp_cpu import BlockSparseMLP_CPU
 from .moe_batch_recon import PAD_MAX, worst_case_bytes
 from ..model.model_tp_alloc import TPAllocation
 from ..util import profile_opt
+from ..util import moe_trace as _moe_trace
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
@@ -1255,6 +1256,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             params["backend"].broadcast(routing_weights, src_device = self.routing_device)
             if check:
                 _routing_check_compare(self.key, local_sel, local_w, selected_experts, routing_weights)
+
+        if _moe_trace.DIR:
+            _moe_trace.record(self, selected_experts, params)
 
         # CPU expert offload (block_sparse_mlp_cpu.py): split layers hand the tail experts'
         # share to the worker now so it computes concurrently with the GPU expert paths below

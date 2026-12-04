@@ -12,6 +12,7 @@ from ..util.progress import ProgressBar
 from .config import Config
 from ..util.misc import Cleanupper
 from .model_tp_fn import *
+from ..util import send_stats as _send_stats
 import uuid
 from ..util import log_tp, global_t0
 from ..tokenizer.mm_embedding import send_embeddings
@@ -234,7 +235,7 @@ class Model_TPMixin:
         conn = self.mp_parent_conn[device]
         if not isinstance(conn, PseudoParentConn):
             _check_command(fn, args)
-        conn.send((fn, args))
+        _send_stats.send(conn, (fn, args))
         if conn.poll(DISPATCH_TIMEOUT):
             result = conn.recv()
         else:
@@ -252,7 +253,7 @@ class Model_TPMixin:
         conn = self.mp_parent_conn[device]
         if not isinstance(conn, PseudoParentConn):
             _check_command(fn, args)
-        conn.send((fn, args))
+        _send_stats.send(conn, (fn, args))
 
 
     def tp_worker_result(self, device):
@@ -286,7 +287,7 @@ class Model_TPMixin:
             conn = self.mp_parent_conn[device]
             if not isinstance(conn, PseudoParentConn):
                 _check_command(fn, d_args)
-            conn.send((fn, d_args))
+            _send_stats.send(conn, (fn, d_args))
 
 
     def tp_worker_wait_multi(self, active_devices: list[int]):
@@ -620,6 +621,11 @@ class Model_TPMixin:
         if verbose:
             allocator.print_split()
         self.plan = allocator.compile_tp_plan()
+        if os.environ.get("EXL3_TP_PLAN_DUMP"):
+            import json
+            with open(os.environ["EXL3_TP_PLAN_DUMP"], "w") as f:
+                json.dump(self.plan, f)
+            print(f" -- EXL3_TP_PLAN_DUMP: {os.environ['EXL3_TP_PLAN_DUMP']}", flush = True)
         self.tp_worker_dispatch_wait_multi(self.active_devices, mp_set_plan, (self.plan, self.active_devices))
 
         # Distribution pipeline

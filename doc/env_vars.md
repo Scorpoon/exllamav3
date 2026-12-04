@@ -1167,6 +1167,26 @@ the stream's queue and that queue wait on each other, the cross-queue waits that
 all resident, and syncs them with an atomic arrival counter instead of a grid sync. Same data movement,
 the output is unchanged.
 
+### `EXL3_GEMV_MR_FUSE_IN` (default: `0`), `EXL3_GEMV_MR_FUSE_IN_MAX_KB` (default: `8`)
+
+ROCm: the single-matrix RDNA multi-row GEMV (`exl3_gemv_mr_*`, m = 1..8) rotates its input inside the
+dot kernel instead of in a separate `exl3_gemv_mr_had_in_single` launch, which saves one launch per
+dense linear. Each wave rotates only the 128-column segments its own split-K range covers into LDS and
+reads nothing else, so no block barrier is needed. Rotation and dot product are the same code on the
+same values, so the output is bit-identical. A call whose rotated rows plus reduction slots would need
+more than `EXL3_GEMV_MR_FUSE_IN_MAX_KB` KiB of LDS per block (1-64) keeps the two-kernel form, and so
+does a call whose output overlaps its input (other blocks may still read the input while the first
+ones store the output). The default of 8 KiB fuses single-row calls only: with more rows every block
+re-rotates all rows of its split-K range, and S=3/4 verify passes got 2-3 % slower at 32 KiB.
+
+### `EXL3_GEMV_MR_FUSE_IN_TRACE` (default: `0`), `EXL3_GEMV_MR_FUSE_IN_CHECK` (default: `0`)
+
+ROCm, diagnostics for `EXL3_GEMV_MR_FUSE_IN`. `_TRACE=1` logs the first 200 single-matrix multi-row
+calls (shape, bit width, pointers, `C_OVERLAPS_A` / `A_HAD_IS_A`). `_CHECK=1` runs every call that
+the fused form would take twice, fused into a scratch output and then the two-kernel form into the
+real output, compares both bit for bit and logs mismatches (and a count every 20000 calls). The model
+output is that of the two-kernel form. It synchronizes after every call, so it is slow.
+
 ## Profiling and measurement
 
 All of these are for measurement runs; with them unset the code paths are unchanged.

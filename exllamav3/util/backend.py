@@ -60,10 +60,12 @@ MOE_MTILE = _env("EXL3_MOE_MTILE", 1, 0) != "0"
 HC_FOLD = _env("EXL3_HC_FOLD", 1, 1) != "0"
 HC_FOLD_MAX_R = 32 if ROCM else 8
 
-# Largest batch that takes the decode paths running a layer's attention, GDN, MLP or MoE as one C++ call. At
-# most MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit and MAX_BSZN of mlp.h, which are the same on every
-# backend. ROCm stops at 8, where its own multi-row decode kernels end
-DECODE_MAX_BSZ = 8 if ROCM else 32
+# Batch limit of the decode paths that run a layer's attention, GDN, MLP or MoE as one C++ call. The C++ statics
+# (MAX_BSZ of BC_Attention and BC_GatedDeltaNetSplit, MAX_BSZN of mlp.h and mlp.py) hold DECODE_STATIC_BSZ rows on every
+# backend, and the Python statics mirror them; DECODE_MAX_BSZ is the batch the decode paths are routed up to.
+# ROCm keeps 8 unless EXL3_ROCM_DECODE_MAX_BSZ raises it (up to DECODE_STATIC_BSZ)
+DECODE_STATIC_BSZ = 32
+DECODE_MAX_BSZ = max(1, min(DECODE_STATIC_BSZ, int(os.environ.get("EXL3_ROCM_DECODE_MAX_BSZ", "8")))) if ROCM else 32
 
 # Split-decode attention (triton_paged.py, bc_attn.py): AMD's Triton backend runs the split kernel at
 # 8 warps / 1 stage without spilling to scratch, where 4 / 2 does. gfx1100 is measured separately: at

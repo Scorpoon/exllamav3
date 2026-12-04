@@ -69,12 +69,17 @@
 #include <mutex>
 #include <atomic>
 
+// Above 8 rows the single-matrix form runs in row slabs of 8 (grid.y, EXL3_GEMV_MR_SLAB): every slab is
+// exactly an 8-row call on its rows, so each row's dot is the same as at m <= 8
+#define EXL3_GEMV_MR_SLAB 8
+#define EXL3_GEMV_MR_MAX_M 32
+
 int exl3_gemv_max_m()
 {
     const char* env = std::getenv("EXL3_GEMV_MAX_M");
     if (!env) return 8;
     int v = atoi(env);
-    return v < 1 ? 1 : (v > 8 ? 8 : v);
+    return v < 1 ? 1 : (v > EXL3_GEMV_MR_MAX_M ? EXL3_GEMV_MR_MAX_M : v);
 }
 
 // m == 1 goes through this structure too, with a row tile of 1 -- rows read
@@ -748,11 +753,14 @@ void exl3_gemv_mr_dot_single
     const int lane = threadIdx.x % 32;
     const int tile_n = blockIdx.x * tpb;
     const int n_tiles = size_n / 16;
+    // Row slab (grid.y > 1 only above EXL3_GEMV_MR_SLAB rows)
+    const int r0 = blockIdx.y * EXL3_GEMV_MR_SLAB;
+    const int rows = size_m - r0 < EXL3_GEMV_MR_SLAB ? size_m - r0 : (gridDim.y > 1 ? EXL3_GEMV_MR_SLAB : size_m);
     exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M>
     (
-        pb->A_had, size_k, pb->B, size_k, n_tiles, tile_n,
-        pb->C, 0, size_n, size_m, pb->svh,
-        pb->seg_counters, warp_id, lane, core, tpb
+        pb->A_had + (int64_t) r0 * size_k, size_k, pb->B, size_k, n_tiles, tile_n,
+        pb->C, (int64_t) r0 * size_n, size_n, rows, pb->svh,
+        pb->seg_counters + blockIdx.y * (size_n / 128), warp_id, lane, core, tpb
     );
 }
 
@@ -796,6 +804,11 @@ void exl3_gemv_mr_fused_single
     const int tile_n = blockIdx.x * tpb;
     const int n_tiles = size_n / 16;
 
+    // Row slab (grid.y > 1 only above EXL3_GEMV_MR_SLAB rows): this block's rows of A, C and its counters
+    const int r0 = blockIdx.y * EXL3_GEMV_MR_SLAB;
+    const int rows = size_m - r0 < EXL3_GEMV_MR_SLAB ? size_m - r0 : (gridDim.y > 1 ? EXL3_GEMV_MR_SLAB : size_m);
+    A += (int64_t) r0 * size_k;
+
     extern __shared__ char shared_mem[];
     half* sh_a = (half*) (shared_mem + WARPS_PER_BLOCK * M * EXL3_GEMV_TILES_TMAX * 16 * sizeof(float));
 
@@ -807,7 +820,7 @@ void exl3_gemv_mr_fused_single
     {
         const int s0 = kb0 / 8;
         const int s1 = (kb1 + 7) / 8;
-        for (int row = 0; row < size_m; ++row)
+        for (int row = 0; row < rows; ++row)
             for (int seg = s0; seg < s1; ++seg)
             {
                 const int64_t off = (int64_t) row * size_k + seg * 128;
@@ -822,8 +835,8 @@ void exl3_gemv_mr_fused_single
     exl3_gemv_mr_body<bits, c_fp32, cb, WARPS_PER_BLOCK, M, true>
     (
         sh_a, size_k, B, size_k, n_tiles, tile_n,
-        C, 0, size_n, size_m, svh,
-        pb->seg_counters, warp_id, lane, core, tpb
+        C, (int64_t) r0 * size_n, size_n, rows, svh,
+        pb->seg_counters + blockIdx.y * (size_n / 128), warp_id, lane, core, tpb
     );
 }
 
@@ -1067,7 +1080,9 @@ bool exl3_gemv_multirow_try_launch
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
-    if (size_n / 128 > EXL3_MGEMV_SEG_COUNTERS) return false;
+    const int slabs = size_m > EXL3_GEMV_MR_SLAB ? CEIL_DIVIDE(size_m, EXL3_GEMV_MR_SLAB) : 1;
+    const int m_rows = slabs > 1 ? EXL3_GEMV_MR_SLAB : size_m;     // rows per block
+    if (slabs * (size_n / 128) > EXL3_MGEMV_SEG_COUNTERS) return false;
     Exl3GemvMrParams* pb = exl3_gemv_mr_param_block(device, graph == nullptr);
     if (!pb) return false;
 
@@ -1115,14 +1130,14 @@ bool exl3_gemv_multirow_try_launch
     {
         const int n_tiles = size_n / 16;
         const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
-        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int m_tile = exl3_gemv_mr_row_tile(m_rows);
         const size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile)
-                          + (size_t) size_m * size_k * sizeof(half);
+                          + (size_t) m_rows * size_k * sizeof(half);
         if (smem <= exl3_gemv_mr_fuse_in_max_bytes())
         {
             const int core = exl3_gemv_core_mode();
             const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
-            dim3 grid(n_tiles / tpb, 1);
+            dim3 grid(n_tiles / tpb, slabs);
             dim3 block(warps * 32);
             Graph* mr_rec = graph;
             void* c_dst = chk_c ? chk_c : C_ptr;
@@ -1159,10 +1174,10 @@ bool exl3_gemv_multirow_try_launch
     {
         const int n_tiles = size_n / 16;
         const int warps = exl3_gemv_mr_warps(size_k, n_tiles, 1);
-        const int m_tile = exl3_gemv_mr_row_tile(size_m);
+        const int m_tile = exl3_gemv_mr_row_tile(m_rows);
         const int core = exl3_gemv_core_mode();
         const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, 1, warps);
-        dim3 grid(n_tiles / tpb, 1);
+        dim3 grid(n_tiles / tpb, slabs);
         dim3 block(warps * 32);
         size_t smem = exl3_gemv_mr_smem_bytes(warps, m_tile);
         Graph* mr_rec = nullptr;
@@ -1221,7 +1236,8 @@ bool exl3_mgemv_multirow_try_launch
     Graph* graph
 )
 {
-    if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()) return false;
+    if (size_m < exl3_gemv_mr_min_m(size_n / 16) || size_m > exl3_gemv_max_m()
+        || size_m > EXL3_GEMV_MR_SLAB) return false;   // no row slabs in the multi-matrix form
     if (!exl3_gemv_mr_k_ok(K, cb)) return false;
     if (size_k % 128 || size_n % 128) return false;
     // Weighted calls (MoE down) at m == 1 with the mgemv epilogue; see the header

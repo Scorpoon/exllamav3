@@ -132,6 +132,27 @@ site. Mixes without a pending update, and every mix on tensor-parallel ranks (wh
 update), keep the RDNA kernels. The two kernel families sum in a different order, so outputs can
 differ from the default in the last bits.
 
+### `EXL3_ROCM_DECODE_MAX_BSZ` (default: `8`)
+
+ROCm: the batch size up to which the decode paths that run a layer's attention, GDN, MLP or MoE as one C++
+call (`EXL3_BC_ATTN`, `EXL3_BC_GDN`, the fused MLP and block-sparse decode kernels) take a decode step, at
+most `32`. CUDA always uses `32`. The C++ and Python statics are sized for `32` on both backends either way,
+so the variable only moves the routing: past the limit, a batch takes the general (prefill-style) paths,
+which are much slower per row at these sizes. The MoE decode kernels additionally stop at 256 slots, i.e.
+`256 / num_experts_per_tok` rows. Raise it for servers that run more than eight sequences at once. The
+fused MLP decode path counts rows (`bsz * q_len`), so short prefill passes of 9..32 tokens take it too; its
+kernels sum in a different order than the general paths, so outputs from those passes can differ in the
+last bits from the default (deterministic). Passes of up to eight rows, which includes speculative verify
+passes at up to seven drafts, run the same kernels either way.
+
+### `EXL3_ROCM_GR_FUSED_MAX_R` (default: `8`)
+
+ROCm: the row count up to which a gated-residual (mHC) site mixes its streams with the fused decode pair
+(`gr_dots` + `gr_finalize`) instead of the tiled/Triton prefill path, at most `32`. Past eight rows the
+fused pair is still cheaper on RDNA, so batched decode with `EXL3_ROCM_DECODE_MAX_BSZ` above `8` gains
+from raising this to the same value. Rows up to eight take the same kernels either way; at 9..32 rows
+(including short prefill passes) the result can differ from the default in the last bits.
+
 ### `EXL3_BC_GDN` (default: `1`)
 
 Gated-delta-net (Qwen3-Next/3.5, KDA in GLM-5.3/Kimi Linear) counterpart of `EXL3_BC_ATTN`:
@@ -1304,6 +1325,17 @@ calls (shape, bit width, pointers, `C_OVERLAPS_A` / `A_HAD_IS_A`). `_CHECK=1` ru
 the fused form would take twice, fused into a scratch output and then the two-kernel form into the
 real output, compares both bit for bit and logs mismatches (and a count every 20000 calls). The model
 output is that of the two-kernel form. It synchronizes after every call, so it is slow.
+
+### `EXL3_GEMV_MAX_M` (default: `8`)
+
+ROCm: the largest row count that takes the multi-row RDNA GEMV (`exl3_gemv_multirow_rdna.cu`) for a
+single quantized projection, `1` to `32` (`1` switches the path off). Above eight rows the GEMV runs in
+row slabs of eight, one block row per slab, each computing exactly what an eight-row call on those rows
+computes. Past the limit the projections take the general GEMM, which at 9..32 rows is several times
+slower; batched decode with `EXL3_ROCM_DECODE_MAX_BSZ` above `8` gains from raising this to the same
+value. The multi-matrix form (fused gate/up, q/k/v) stays at eight rows. At 9..32 rows (including short
+prefill passes) the result can differ from the general GEMM's in the last bits; up to eight rows nothing
+changes.
 
 ### `EXL3_MOE_DEC_FUSE_IN` (default: `0`)
 

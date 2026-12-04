@@ -22,6 +22,31 @@ _nccl_fp32 = os.environ.get("EXL3_TP_NCCL_FP32", "0") != "0"
 _direct_ar_env = os.environ.get("EXL3_TP_DIRECT_AR", "1") != "0"
 _fused_ar_norm_env = os.environ.get("EXL3_TP_FUSED_AR_NORM", "1") != "0"
 _no_fp16_wire_env = os.environ.get("EXL3_TP_NO_FP16_WIRE", "0") != "0"
+# TP measurement switches for the kernel-budget analysis, evaluated once at module import,
+# all default OFF. With all three off, TPBackendNative is the production path unchanged.
+# EXL3_TP_NO_REDUCE=1: skip both all_reduce and fwd_barrier and pass the local partial
+#     through in place. The output is numerically WRONG; measurement runs only. Announced
+#     loudly at import (every rank process prints on module load).
+# EXL3_TP_NO_BARRIER=1: skip fwd_barrier only, the reductions stay.
+# EXL3_TP_COUNT=1: count all_reduce and fwd_barrier calls per rank process and log one
+#     line with the counters every _tp_count_window forward passes, then reset them. The
+#     step tick is the existing per-pass end_cpu_reduce_jobs hook; a draft (MTP) pass is
+#     one pass too, so the line counts dispatched passes, not accepted tokens.
+_tp_no_reduce = os.environ.get("EXL3_TP_NO_REDUCE", "0") != "0"
+_tp_no_barrier = os.environ.get("EXL3_TP_NO_BARRIER", "0") != "0"
+_tp_count = os.environ.get("EXL3_TP_COUNT", "0") != "0"
+_tp_count_window = 200
+
+if _tp_no_reduce or _tp_no_barrier or _tp_count:
+    _tp_active = []
+    if _tp_no_reduce:
+        _tp_active.append("EXL3_TP_NO_REDUCE=1 -> all_reduce and fwd_barrier are SKIPPED, "
+                          "OUTPUT IS NUMERICALLY WRONG, MEASUREMENT RUN ONLY")
+    if _tp_no_barrier:
+        _tp_active.append("EXL3_TP_NO_BARRIER=1 -> fwd_barrier skipped")
+    if _tp_count:
+        _tp_active.append(f"EXL3_TP_COUNT=1 -> collective counters logged every {_tp_count_window} passes")
+    print(" !! TP measurement switch ACTIVE: " + "; ".join(_tp_active), flush = True)
 # 17 slots (16 devices + accumulator) x 2MB: 8 ring stages of the 256KB reduce chunk size
 SHBUF_SIZE_R = 17 * 8 * 256 * 1024
 SHBUF_SIZE_S = 16 * 1024
@@ -283,6 +308,10 @@ class TPBackendNative(TPBackend):
         self.master = master
         self.cpu = cpu
         self.cpu_is_pinned = False
+        # EXL3_TP_COUNT call counters, per rank process (see the flags at module top)
+        self._cnt_all_reduce = 0
+        self._cnt_fwd_barrier = 0
+        self._cnt_steps = 0
 
         # Direct GPU-SHM decode all-reduce bypasses the CPU helper process for small world sizes:
         # for 2 GPUs each GPU reads/writes 1x payload (same PCIe traffic, zero CPU hop); for 3-4 GPUs
@@ -447,6 +476,7 @@ class TPBackendNative(TPBackend):
 
 
     def close(self):
+
         if not self.cpu:
             log_tp(self.device, f"Host unregister G")
             cuda_host_unregister(self.ptr_g)
@@ -491,6 +521,10 @@ class TPBackendNative(TPBackend):
 
 
     def fwd_barrier(self):
+        if _tp_count:
+            self._cnt_fwd_barrier += 1
+        if _tp_no_reduce or _tp_no_barrier:
+            return
         ext.pg_barrier(self.ptr_g, self.dev_g, self.active_devices, self.device, self.abort_flag)
 
 
@@ -562,6 +596,11 @@ class TPBackendNative(TPBackend):
         return d
 
     def all_reduce(self, tensor: torch.Tensor, contribution: bool = True):
+        if _tp_count:
+            self._cnt_all_reduce += 1
+        if _tp_no_reduce:
+            # Benchmark pass: the local partial stays in the tensor (in-place contract kept)
+            return
         if self.can_direct_all_reduce(tensor):
             stage = self.direct_stage
             self.direct_stage = (stage + 1) & 0x7fffffff
@@ -694,6 +733,17 @@ class TPBackendNative(TPBackend):
 
 
     def end_cpu_reduce_jobs(self):
+        if _tp_count:
+            # One tick per dispatched forward pass on this rank (mp_model_forward calls this
+            # exactly once per pass, draft passes included)
+            self._cnt_steps += 1
+            if self._cnt_steps >= _tp_count_window:
+                log_tp(self.device, f"TP-COUNT window ({self._cnt_steps} passes): "
+                                    f"all_reduce {self._cnt_all_reduce}, fwd_barrier {self._cnt_fwd_barrier} "
+                                    f"(counters reset)")
+                self._cnt_all_reduce = 0
+                self._cnt_fwd_barrier = 0
+                self._cnt_steps = 0
         if self.master:
             ext.end_cpu_reduce_jobs(
                 self.ptr_g,

@@ -1324,6 +1324,12 @@ the full head is implausible and is measured again at 4x the round count, up to 
 break-even miss rate never switches the subset off. `0` disables the re-benchmark and decides from the
 load-time numbers.
 
+### `EXL3_MTP_FUSED_GLUE` (default: `1` on ROCm, `0` on CUDA)
+
+Qwen3.8-Flash-Next MTP input layer: the norm over the flattened hyper-connection streams runs as one
+`rms_norm` launch instead of eight torch ops per draft step. `0` restores the torch ops.
+
+
 ## ROCm decode
 
 ### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)

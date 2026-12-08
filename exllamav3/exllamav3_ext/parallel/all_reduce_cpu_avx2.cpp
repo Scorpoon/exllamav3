@@ -563,6 +563,7 @@ static void perform_cpu_reduce_with
     // participating rank for multi-chunk (prefill-size) payloads, capped by the slice pool;
     // EXL3_TP_REDUCE_THREADS overrides. Decode-size reduces stay single-threaded
     static const int env_threads = [] { const char* e = getenv("EXL3_TP_REDUCE_THREADS"); return e ? atoi(e) : 0; }();
+    static const bool reduce_ordered = [] { const char* e = getenv("EXL3_TP_REDUCE_ORDERED"); return e && strcmp(e, "0") != 0; }();
     int acc_threads = 1;
     if (multi)
     {
@@ -630,8 +631,13 @@ static void perform_cpu_reduce_with
 
                 bool no_contrib;
 
-                // Device is ready
-                if (cpusum_device_arrived(ctx, device, stage, multi, &no_contrib))
+                // Device is ready. EXL3_TP_REDUCE_ORDERED: accumulate strictly in device order, so the bf16 sum
+                // does not depend on which rank arrives first
+                if (!cpusum_device_arrived(ctx, device, stage, multi, &no_contrib))
+                {
+                    if (reduce_ordered) break;
+                }
+                else
                 {
                     rem_devices &= ~(1 << device);
 

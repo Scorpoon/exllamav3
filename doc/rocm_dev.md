@@ -73,6 +73,14 @@ For the n-gram table of Qwen3.8-Flash-Next, `ngram_ram: true` in tabbyAPI (`-ngr
 | `EXL3_ROCM_GR_GATE_BD` | 64 | Wider column tile of the gated-residual gate kernel | +3–4 % | yes |
 | `EXL3_TP_HC_SHARD` | 0 | Hyperconnection stream rows sharded across ranks (reduce-scatter + all-gather instead of all-reduce) | +14 % | no |
 
+### Reproducibility
+
+| Switch | Default | What it does | Effect | Bit-identical |
+|---|---|---|---|---|
+| `EXL3_TP_REDUCE_ORDERED` | 0 | CPU all-reduce adds the ranks in fixed order instead of arrival order, so greedy output under TP repeats from run to run (three or more ranks) | decode −0.3 % | no (fixes the order, which is otherwise random) |
+
+Not in the environment above, since it costs a little speed; turn it on for bit-checks under TP.
+
 ### Measurement tools
 
 `EXL3_PROF`, `EXL3_PROBE`, `EXL3_TP_COUNT`, `EXL3_TP_NO_BARRIER`, `EXL3_TP_NO_REDUCE`, `EXL3_TP_SEND_STATS`, `EXL3_TP_PLAN_DUMP`, `EXL3_TP_SPARSE_DRAFT_LOG`, `EXL3_MOE_TRACE`, `EXL3_HOST_SAMPLE`, `EXL3_GEMV_MR_FUSE_IN_TRACE` / `_CHECK`. None of them changes the output; see env_vars.md.

@@ -1,5 +1,6 @@
 #if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86))
 #include <immintrin.h>
+#include <cstring>
 #include "all_reduce_cpu_avx512.h"
 #include "all_reduce_cpu_avx2.h"
 #include "../avx512_target.h"
@@ -281,6 +282,7 @@ void perform_cpu_reduce_avx512
     // with contributor count and a single thread's ~31 GB/s wire rate cannot cover a PCIe5 link
     // or 3+ ranks), capped by the pool size. EXL3_TP_REDUCE_THREADS overrides
     static const int env_threads = [] { const char* e = getenv("EXL3_TP_REDUCE_THREADS"); return e ? atoi(e) : 0; }();
+    static const bool reduce_ordered = [] { const char* e = getenv("EXL3_TP_REDUCE_ORDERED"); return e && strcmp(e, "0") != 0; }();
     int acc_threads = 1;
     if (multi)
     {
@@ -341,7 +343,12 @@ void perform_cpu_reduce_avx512
                 if (!(rem_devices & (1 << device))) continue;
 
                 bool no_contrib;
-                if (cpusum_device_arrived(ctx, device, stage, multi, &no_contrib))
+                // EXL3_TP_REDUCE_ORDERED: accumulate strictly in device order (see AVX2 path)
+                if (!cpusum_device_arrived(ctx, device, stage, multi, &no_contrib))
+                {
+                    if (reduce_ordered) break;
+                }
+                else
                 {
                     rem_devices &= ~(1 << device);
 

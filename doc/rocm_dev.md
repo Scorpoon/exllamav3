@@ -51,8 +51,8 @@ For the n-gram table of Qwen3.8-Flash-Next, `ngram_ram: true` in tabbyAPI (`-ngr
 |---|---|---|---|---|
 | `EXL3_TP_NO_COOP` | 0 | Gather launches without the cooperative queue | Removes the intermittent slow state, 18.0 → 11.6 ms per step | yes |
 | `EXL3_MOE_DEC_FUSE_IN` | 0 | Routed-MoE decode in two launches (input rotations fused), expert ranges skipped in place on TP ranks, no pick limit | Covers 7–8 row verification passes of top-10 models; base of the shared-expert fold | no |
-| `EXL3_ROCM_MOE_SH_FOLD` | 0 | Shared expert folded into the routed launches (any width 2–8 bits), split across the TP ranks | Decode 79.8 → 88.0 forwards/s (4.18bpw, against the aux stream) | no (deterministic) |
-| `EXL3_ROCM_MOE_FOLD_DN` | 1 | Shorter down launch of the folded op | −0.5 ms per step at 5 rows | yes |
+| `EXL3_ROCM_MOE_SH_FOLD` | 0 | Shared expert folded into the routed launches (integer widths 2–8, standalone; fast down handoff, `MR=2` pairing, `multiProcessorCount`-aware 4-tile/block auto), split across TP ranks | Decode 79.8 → 88.0 it/s (TP3), +8.5–10.6 % single-GPU `gfx1200`, −25 % at S=7 (`top_k=10`) | no (deterministic) |
+| `EXL3_ROCM_GR_FIN_CPB` | auto (gfx1201 only) | Gated-residual decode finalize builds its low-rank activations once per 2–4 column quads | −0.35 ms per step at 5 rows, −0.7 at 7 | yes |
 | `EXL3_GEMV_MR_FUSE_IN` | 0 | Input rotation inside the multi-row GEMV | One launch less per dense linear | yes |
 | `EXL3_TP_QSA_SPLIT` | 0 | QSA attention layers split by K/V head | Balances the attention layers across ranks | no |
 | `EXL3_TP_SPARSE_DRAFT`, `EXL3_TP_SPARSE_REBENCH` | 0, 64 | Sparse draft head for MTP drafting with a TP target | Faster draft steps | yes |
@@ -83,4 +83,4 @@ Not in the environment above, since it costs a little speed; turn it on for bit-
 
 ### Measurement tools
 
-`EXL3_PROF`, `EXL3_PROBE`, `EXL3_TP_COUNT`, `EXL3_TP_NO_BARRIER`, `EXL3_TP_NO_REDUCE`, `EXL3_TP_SEND_STATS`, `EXL3_TP_PLAN_DUMP`, `EXL3_TP_SPARSE_DRAFT_LOG`, `EXL3_MOE_TRACE`, `EXL3_HOST_SAMPLE`, `EXL3_GEMV_MR_FUSE_IN_TRACE` / `_CHECK`. None of them changes the output; see env_vars.md.
+`EXL3_PROF`, `EXL3_PROBE`, `EXL3_TP_COUNT`, `EXL3_TP_NO_BARRIER`, `EXL3_TP_NO_REDUCE`, `EXL3_TP_SEND_STATS`, `EXL3_TP_PLAN_DUMP`, `EXL3_TP_SPARSE_DRAFT_LOG`, `EXL3_MOE_TRACE`, `EXL3_HOST_SAMPLE`. None of them changes the output; see env_vars.md.

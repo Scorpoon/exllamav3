@@ -520,3 +520,69 @@ def test_selector_chains_candidates_from_anchor_and_returns_scores():
     assert path.tolist() == [[2, 1]]
     assert confidence.tolist() == [[4.0, 3.0]]
 
+
+@needs_dflash2
+def test_selector_host_codebooks_parity_and_export(device, monkeypatch):
+    """Host-resident selector codebooks (EXL3_DFLASH2_HOST_CB=1) produce identical walk_block
+    outputs to VRAM codebooks, export CPU tensors in get_tensors(), and clean up on unload()."""
+    import exllamav3.modules.arch_specific.dflash2 as dflash2_mod
+    from exllamav3.modules.quant import LinearFP16
+
+    torch.manual_seed(13)
+    bsz, block, hidden_size, rank, vocab, k = 2, 8, 128, 64, 1024, 16
+    pred_cpu = (torch.randn(vocab, rank) * 0.1).half()
+    succ_cpu = (torch.randn(vocab, rank) * 0.1).half()
+    proj_w = (torch.randn(hidden_size, rank, device = device) * 0.1).half()
+
+    class _FakeSTC:
+        def get_tensor(self, key, dev, optional = False, allow_bf16 = False, no_defer = False, arena = True):
+            if key == "selector.predecessor_codebook":
+                return pred_cpu.to(dev)
+            if key == "selector.successor_codebook":
+                return succ_cpu.to(dev)
+            return None
+
+    def make_selector(host_cb: bool):
+        monkeypatch.setattr(dflash2_mod, "_dflash2_host_cb", host_cb)
+        cfg = SimpleNamespace(stc = _FakeSTC())
+        sel = DFlash2Selector(cfg, "selector", vocab_size = vocab, hidden_size = hidden_size, rank = rank, top_k = k)
+        # Skip loading hidden_proj from fake STC; load only the selector codebooks
+        sel.device = device
+        sel.pred_codebook = sel._load_codebook(sel.key_pred)
+        sel.succ_codebook = sel._load_codebook(sel.key_succ)
+        sel.hidden_proj.inner = LinearFP16(hidden_size, rank, proj_w, None, hidden_size, rank, 0, 0)
+        return sel
+
+    sel_vram = make_selector(False)
+    sel_host = make_selector(True)
+    assert len(sel_host._pinned_store) == 2
+    assert sel_host.pred_codebook.is_cuda and sel_host.succ_codebook.is_cuda
+
+    state = torch.randn(bsz, block, hidden_size, device = device).half()
+    logits = torch.randn(bsz, block, vocab, device = device).half()
+    anchor = torch.randint(0, vocab, (bsz,), device = device)
+
+    out_v, conf_v = sel_vram.walk_block(state[:, 1:], logits[:, 1:], anchor, return_confidence = True)
+    out_h, conf_h = sel_host.walk_block(state[:, 1:], logits[:, 1:], anchor, return_confidence = True)
+    assert torch.equal(out_v, out_h)
+    assert torch.equal(conf_v, conf_h)
+
+    exported = sel_host.get_tensors()
+    assert exported[sel_host.key_pred].device.type == "cpu"
+    assert exported[sel_host.key_succ].device.type == "cpu"
+    assert torch.equal(exported[sel_host.key_pred], pred_cpu)
+    assert torch.equal(exported[sel_host.key_succ], succ_cpu)
+
+    sel_host.unload()
+    assert len(sel_host._pinned_store) == 0 and sel_host.pred_codebook is None
+
+    # Pin/alias failure falls back gracefully to VRAM without leaving stale pinned entries
+    def _fail_pin(*args, **kwargs):
+        raise RuntimeError("pin failed")
+    monkeypatch.setattr(dflash2_mod.ext, "pinned_cuda_view", _fail_pin)
+    sel_fb = make_selector(True)
+    assert len(sel_fb._pinned_store) == 0
+    assert sel_fb.pred_codebook.is_cuda and sel_fb.succ_codebook.is_cuda
+    out_fb, conf_fb = sel_fb.walk_block(state[:, 1:], logits[:, 1:], anchor, return_confidence = True)
+    assert torch.equal(out_v, out_fb) and torch.equal(conf_v, conf_fb)
+

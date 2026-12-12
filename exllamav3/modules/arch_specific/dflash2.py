@@ -24,9 +24,9 @@ from ...ext import exllamav3_ext as ext
 # EXL3_DFLASH2_HOST_CB: keep the selector codebooks (raw fp16/bf16 [vocab, rank]) in pinned
 # host RAM and serve the CUDA kernels through a zero-copy device alias, exactly like
 # Linear.pin_linears: the kernels take the alias (a real CUDA tensor whose pages live in host
-# memory), so the whole bulk footprint leaves VRAM and every gather read goes over PCIe.
-# Env-gated for A/B testing.
-_dflash2_host_cb = os.environ.get("EXL3_DFLASH2_HOST_CB", "0") != "0"
+# memory), saving ~200-250 MiB of VRAM per drafter at ~6-15 us/round overhead (falls back to
+# VRAM if pinning/aliasing fails). Set to 0 to keep codebooks in VRAM.
+_dflash2_host_cb = os.environ.get("EXL3_DFLASH2_HOST_CB", "1") != "0"
 
 
 def _grouped_dynamic_convolve_torch(
@@ -320,12 +320,17 @@ class DFlash2Selector(Module):
         # Page-lock a copy of the bulk tensor and hand the kernels a zero-copy CUDA alias of
         # it (same pattern as Linear.pin_linears). The alias does not own the memory: the
         # pinned source lives in _pinned_store for the module's lifetime and doubles as the
-        # export value in get_tensors
+        # export value in get_tensors. Fall back to VRAM if pinning/mapping is unavailable.
         if t.device.type != "cpu":
             raise ValueError(f"{key}: expected a CPU tensor to pin, got {t.device}")
-        pinned = t.contiguous().pin_memory()
+        t_c = t.contiguous()
+        try:
+            pinned = t_c.pin_memory()
+            view = ext.pinned_cuda_view(pinned, dev.index if dev.index is not None else 0)
+        except RuntimeError:
+            return t_c.to(dev)
         self._pinned_store[key] = pinned
-        return ext.pinned_cuda_view(pinned, dev.index if dev.index is not None else 0)
+        return view
 
 
     @override

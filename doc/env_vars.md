@@ -1175,6 +1175,14 @@ weights (fp16 or EXL3 trellis) in pinned host memory instead of VRAM, computing 
 a zero-copy device alias. Trades vision-tower speed for VRAM. Set before loading the vision
 component.
 
+### `EXL3_DFLASH2_HOST_CB` (default: `1`)
+
+Store the DFlash2 candidate selector's predecessor and successor codebooks (`[vocab, rank]`
+fp16/bf16, typically ~200–250 MiB) in pinned host RAM and serve `dflash2_selector_walk` via
+a zero-copy device alias (`pinned_cuda_view`), falling back to VRAM if pinning or mapping
+fails. The walk reads only ~60 KB per 7-token draft round (~6–15 µs at `bsz = 1`). Set to
+`0` to keep the codebooks in VRAM.
+
 ## Multi-GPU
 
 ### `EXLLAMA_NO_P2P_COPY` (default: unset)

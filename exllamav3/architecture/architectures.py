@@ -65,6 +65,7 @@ from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
 from .qwen3_vl_moe import Qwen3VLMoeModel
 from .seedoss import SeedOssModel
+from .sensenova_loop import SenseNovaLoopModel
 from .smollm3 import SmolLM3Model
 from .solar_open_moe import SolarOpenMoeModel
 from .spark2_5 import Spark2_5Model
@@ -154,6 +155,7 @@ ARCHITECTURES = {
         Qwen4MoeVLModel,
         Qwen4VLModel,
         SeedOssModel,
+        SenseNovaLoopModel,
         SmolLM3Model,
         SolarOpenMoeModel,
         Spark2_5Model,

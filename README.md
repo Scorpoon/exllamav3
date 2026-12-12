@@ -271,6 +271,7 @@ python examples/chat.py -h
 | **Qwen 3.5 MoE**                                  | `Qwen3_5MoeForConditionalGeneration`                                          |     ✓     |                       |
 | **Qwen 3.8-Flash-Next**                           | `Qwen4ExpForConditionalGeneration`                                            |     ✓     |                       |
 | **Seed-OSS**                                      | `SeedOssForCausalLM`                                                          |            |                       |
+| **SenseNova Loop**                                | `SenseNovaLoopForConditionalGeneration`                                       |     ✓     |                       |
 | **SmolLM**                                        | `SmolLM3ForCausalLM`                                                          |            |                       |
 | **SolarOpen**                                     | `SolarOpenForCausalLM`                                                        |            |                       |
 | **Step 3.5 Flash**                                | `Step3p5ForCausalLM`                                                          |            |                       |

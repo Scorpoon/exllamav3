@@ -140,7 +140,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("dsa_topk", &dsa_topk, "dsa_topk");
     m.def("dsa_topk_tile", &dsa_topk_tile, "dsa_topk_tile");
     m.def("dsa_topk_merge_tiles", &dsa_topk_merge_tiles, "dsa_topk_merge_tiles");
-    m.def("hc_mix", &hc_mix, "hc_mix");
+    m.def("hc_mix", &hc_mix, "hc_mix",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("transpose_comb") = true);
     m.def("hc_mix_carry", &hc_mix_carry, "hc_mix_carry");
     m.def("hc_mix_nocomb", &hc_mix_nocomb, "hc_mix_nocomb");
     m.def("ple_gate", &ple_gate, "ple_gate");
@@ -168,7 +171,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def_property_readonly("hits", &NgramRowCache::hits)
         .def_property_readonly("misses", &NgramRowCache::misses);
     m.def("hc_head", &hc_head, "hc_head");
-    m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused");
+    m.def("hc_mix_fused", &hc_mix_fused, "hc_mix_fused",
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg(), py::arg(), py::arg(), py::arg(), py::arg(),
+          py::arg("transpose_comb") = true);
     m.def("dequant_blocks", &dequant_blocks, "dequant_blocks");
     m.def("hc_mix_num_chunks", &hc_mix_num_chunks, "hc_mix_num_chunks");
     m.def("hc_apply", &hc_apply, "hc_apply");

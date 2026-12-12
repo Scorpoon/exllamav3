@@ -75,7 +75,7 @@ class Generator:
         pipelined_prefill: bool = True,
         ngram_match_min: int = 0,
         dynamic_draft_tokens: bool = False,
-        draft_confidence: float = 0.4,
+        draft_confidence: float | None = None,
         record_draft_stats: bool = False,
         ngram_corpus: str | None = None,
         hybrid_draft_tokens: int = 0,
@@ -175,8 +175,10 @@ class Generator:
             drafted position only yields a token if every position before it is accepted too, so
             drafting stops (AR, sequential MTP) or the drafted block is truncated before verification
             (DFlash, block MTP) where the running product of conditional estimates falls below the
-            target. Lower values keep longer drafts; higher values truncate more aggressively. Ignored
-            for n-gram drafting.
+            target. Defaults to 0.25 for block drafters (fixed drafting cost, only marginal target
+            verify cost per kept position) and 0.4 for sequential drafters (one drafter forward per
+            position). Lower values keep longer drafts; higher values truncate more aggressively.
+            Ignored for n-gram drafting.
 
         :param record_draft_stats:
             Append (position, window, accepted) per verification round to job.draft_stats, for analysis.
@@ -476,6 +478,9 @@ class Generator:
         self.draft_calibrator = None
         self._draft_conf_round = None
         if self.dynamic_draft and self.draft_model is not None:
+            if draft_confidence is None:
+                is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
+                draft_confidence = 0.25 if is_block else 0.4
             self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # Sparse drafting head over a frequency-selected vocabulary subset (layer-split mode only)

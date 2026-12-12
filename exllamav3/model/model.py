@@ -680,6 +680,7 @@ class Model(Model_TPMixin, Model_LSMixin):
             assert max_output_factor >= 1, "max_output_factor must be positive"
 
             if device is not None:
+                device = torch.device(device)
                 assert not bool(reserve_per_device) and not bool(use_per_device), \
                     "Cannot specify reserve_per_device or use_per_device when loading to single device."
                 assert not tensor_p, \

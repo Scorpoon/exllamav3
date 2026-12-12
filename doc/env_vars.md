@@ -1297,6 +1297,17 @@ cross-queue waits that slow every kernel on gfx1201 (ROCm/TheRock#9297). `pg_gat
 per rank, all resident, and syncs them with a monotonic arrival counter instead of a grid sync. Same data
 movement, the output is unchanged.
 
+## ROCm decode
+
+### `EXL3_GEMV_MR_FUSE_IN` (default: `0`)
+
+ROCm: the single-matrix RDNA multi-row GEMV (`exl3_gemv_mr_*`) rotates its input inside the dot kernel
+instead of in a separate `exl3_gemv_mr_had_in_single` launch, saving one launch per dense linear when
+the rotated rows plus reduction slots fit within 8 KiB of LDS per block (single-row decode; larger
+calls and calls whose output overlaps the input keep the two-kernel form). Each wave rotates only the
+128-column segments its own split-K range covers into LDS, so no block barrier is needed. Rotation and
+dot product execute the same arithmetic on the same values, so the output is bit-identical.
+
 ## Profiling and measurement
 
 All of these are for measurement runs; with them unset the code paths are unchanged.

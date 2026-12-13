@@ -58,6 +58,7 @@ EXL3_MOE_FUSED_ROWS=128
 EXL3_MOE_BATCH_RECON=1
 EXL3_TP_HC_SHARD=1
 EXL3_ROCM_RECON_NT=1
+EXL3_MOE_RECON_FP16_OUT=1
 ```
 
 `GPU_MAX_HW_QUEUES=1` is required on gfx1201. With more hardware queues, waits across queues put every run into a state where each decode step takes about 5 ms longer (ROCm/TheRock#9297). `EXL3_EXPANDABLE_SEGMENTS=1` turns on the allocator's expandable segments, which exllamav3 leaves off on ROCm by default; it saves about 5 GB of VRAM per GPU here. `EXL3_PREFILL_SUB_CHUNK=2048` splits each prefill chunk into 2048-token blocks: slightly faster at `chunk_size=4096` (6613 vs. 6556 t/s), while `0` is ~1.4 % faster at `chunk_size=8192` (7038 vs. 6938 t/s); perplexity is unchanged.
@@ -95,7 +96,8 @@ For the n-gram table of Qwen3.8-Flash-Next, `ngram_ram: true` in tabbyAPI (`-ngr
 | `EXL3_MOE_FUSED_ROWS=128`, `EXL3_MOE_BATCH_RECON=1` | (upstream switches) | Smaller fused MoE tier, batched reconstruct tier | +8 % | no |
 | `EXL3_ROCM_GR_GATE_BD` | 64 | Wider column tile of the gated-residual gate kernel | +3–4 % | yes |
 | `EXL3_ROCM_GR_DOTS_BK` | auto (`64` on gfx12+) | Wider K tile (`BK=64`, 8 warps, 2 stages) of `_gr_dots_split_h_kernel` in prefill | TP3 +2.7 % (8k) / +1.8 % (4k); 1x R9700 A3B +1.9 % (8k) | no (deterministic; decode bit-identical) |
-| `EXL3_ROCM_RECON_NT` | 0 | Transposed fused reconstruct (`reconstruct_had_slice_t`) + `hgemm_recon_nt` (`OP_T, OP_N`) on dense EXL3 prefill | TP3 +5.3 % (8k) / +3.5 % (4k); 1x R9700 A3B +4.0 % (8k) (3.2x on `N=1024`) | no (decode bit-identical) |)
+| `EXL3_ROCM_RECON_NT` | 0 | Transposed fused reconstruct (`reconstruct_had_slice_t`) + `hgemm_recon_nt` (`OP_T, OP_N`) on dense EXL3 prefill | TP3 +5.3 % (8k) / +3.5 % (4k); 1x R9700 A3B +4.0 % (8k) (3.2x on `N=1024`) | no (decode bit-identical) |
+| `EXL3_MOE_RECON_FP16_OUT` | 0 | FP16 down-projection scratch + fp16 `exl3_moe_gather` with 2x wave capacity in batched-reconstruct MoE prefill | TP3 +3.1 % (8k) / +1.8 % (4k); 1x R9700 A3B +3.2 % (8k) | no (deterministic; decode bit-identical) |
 | `EXL3_TP_HC_SHARD` | 0 | Hyperconnection stream rows sharded across ranks (reduce-scatter + all-gather instead of all-reduce) | +14 % | no |
 
 ### Reproducibility

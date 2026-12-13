@@ -93,6 +93,7 @@ For the n-gram table of Qwen3.8-Flash-Next, `ngram_ram: true` in tabbyAPI (`-ngr
 | `EXL3_MOE_DQ_ATOMIC` | 0 | Per-expert dequant tier accumulates without fp32 atomics | | yes |
 | `EXL3_MOE_FUSED_ROWS=128`, `EXL3_MOE_BATCH_RECON=1` | (upstream switches) | Smaller fused MoE tier, batched reconstruct tier | +8 % | no |
 | `EXL3_ROCM_GR_GATE_BD` | 64 | Wider column tile of the gated-residual gate kernel | +3–4 % | yes |
+| `EXL3_ROCM_GR_DOTS_BK` | auto (`64` on gfx12+) | Wider K tile (`BK=64`, 8 warps, 2 stages) of `_gr_dots_split_h_kernel` in prefill | TP3 +2.7 % (8k) / +1.8 % (4k); 1x R9700 A3B +1.9 % (8k) | no (deterministic; decode bit-identical) |
 | `EXL3_TP_HC_SHARD` | 0 | Hyperconnection stream rows sharded across ranks (reduce-scatter + all-gather instead of all-reduce) | +14 % | no |
 
 ### Reproducibility

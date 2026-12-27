@@ -52,8 +52,13 @@ class FakeProducer:
 
 class FakeConsumer:
 
-    def recv(self, e, cuda = False, **kwargs):
-        return None if e is None else e["t"].to(DEVICE)
+    def recv(self, e, cuda = False, slice_dim = None, first = None, last = None, **kwargs):
+        if e is None:
+            return None
+        t = e["t"]
+        if slice_dim is not None:
+            t = t.narrow(slice_dim, first, last - first)
+        return t.to(DEVICE)
 
 
 class RecordingBackend:

@@ -18,8 +18,15 @@ from .attention_fn.mla_triton import (
 )
 from .attention_fn.bc_attn import MAX_BSZ as _bc_max_bsz
 from .attention_fn.smem import NoFittingConfig
+import math
 import os
 import weakref
+
+# EXL3_TP_MLA_SPLIT=1: MLA layers split by query head under TP (the MQA latent K/V cache,
+# window ring and DSA indexer are replicated on every rank with heads, and the layer ends
+# in an all-reduce instead of a single-rank broadcast)
+def _mla_split_enabled() -> bool:
+    return os.environ.get("EXL3_TP_MLA_SPLIT", "0") == "1"
 
 # Prefill strategy: "mha" (default) up-projects past tiles from the compressed cache and attends
 # in MHA form. ~2.8x fewer FLOPs than running the absorbed form over the whole context. "absorbed"
@@ -633,14 +640,10 @@ class MLAttention(Module):
             self._lora_refresh()
 
         bsz, seqlen, _ = x.shape
-        # The gates act per head, so they need every head on this device. Under TP the layer runs whole on one rank
-        # (allocation max_devices = 1) and the result is broadcast from it (tp_owner)
-        if self.head_gate is not None:
+        # VHA post-mix couples every query head (H x H), so layers with vha_mix stay whole on one rank
+        if self.vha_mix is not None:
             assert not self.tp_reduce or self.tp_owner is not None, \
-                "Tensor parallelism does not split the MLA head gate yet"
-        if self.out_gate is not None:
-            assert not self.tp_reduce or self.tp_owner is not None, \
-                "Tensor parallelism does not split the MLA output gate yet"
+                "Tensor parallelism cannot split MLA layers with VHA cross-head mixing"
         attn_mode = params.get("attn_mode", "flash_attn_nc")
         match attn_mode:
             case "flash_attn":
@@ -2025,12 +2028,12 @@ class MLAttention(Module):
             params["_as_dsa_indices"] = p2.get("dsa_topk_indices")
 
 
-    # Tensor-parallel: the layer runs whole on one device. The latent K/V cache is MQA (nothing
-    # to split by head), the absorbed decode kernels read all heads of a query row, and the
-    # DSA/k-pool indexers are headless, so a head split would replicate the whole KV side for
-    # little gain. The allocator places the layer as a single channel (max_devices = 1); the
-    # other ranks get a head-less stub whose forward only joins the trailing all-reduce with
-    # no contribution, so the residual stream stays in step on every rank
+    # Tensor-parallel: by default (EXL3_TP_MLA_SPLIT=0) the layer runs whole on one device
+    # (max_devices = 1), with other ranks holding head-less stubs that join the trailing broadcast.
+    # With EXL3_TP_MLA_SPLIT=1, eligible MLA layers split across ranks by query head: the compact
+    # MQA latent K/V cache (and window ring / DSA indexer) is replicated on every rank with heads,
+    # while q_b_proj (or q_proj), o_proj, out_gate, head_gate, w_uk_flat, w_uv_flat and sinks are
+    # sliced to the local head range and the layer finishes with an all-reduce.
     _tp_submodules = (
         "q_proj", "q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa",
         "kv_a_layernorm", "o_proj", "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights", "head_gate", "out_gate",
@@ -2038,46 +2041,110 @@ class MLAttention(Module):
     _tp_tensors = ("w_uk_flat", "w_uv_flat", "idx_kpool_ape", "idx_kpool_gate", "idx_kpool_value", "idx_kpool_norm",
                    "sinks", "vha_mix")
 
+    def _tp_head_align(self) -> int | None:
+        """
+        Smallest query-head group size that keeps every head-split EXL3 projection on 128-channel
+        boundaries when EXL3_TP_MLA_SPLIT=1, or None when this layer must stay whole on one rank.
+        """
+        if not _mla_split_enabled():
+            return None
+        # VHA post-mix couples all heads; shared/external indexers or affinity groups stay whole
+        if self.key_vha_u is not None or self.key_vha_v is not None or self.vha_mix is not None:
+            return None
+        if self.indexer_mode in ("shared", "external") or self.tp_affinity is not None:
+            return None
+        if self.num_q_heads < 2:
+            return None
+
+        stc = getattr(self.config, "stc", None)
+
+        def _needs_128(lin) -> bool:
+            if not isinstance(lin, Linear):
+                return False
+            if lin.quant_type is not None:
+                return lin.quant_type == "exl3"
+            if stc is not None and hasattr(stc, "has_tensor"):
+                return stc.has_tensor(f"{lin.key}.trellis")
+            return False
+
+        align = 1
+        q_lin = self.q_b_proj if self.q_lora_rank is not None else self.q_proj
+        if _needs_128(q_lin):
+            align = math.lcm(align, 128 // math.gcd(128, self.qk_head_dim))
+        if _needs_128(self.o_proj) or _needs_128(self.out_gate):
+            align = math.lcm(align, 128 // math.gcd(128, self.v_head_dim))
+        if self.num_q_heads % align != 0 or self.num_q_heads < 2 * align:
+            return None
+        return align
+
     def make_tp_allocation(self, options: dict) -> list[TPAllocation]:
         stc = self.config.stc
+        head_align = self._tp_head_align()
         linears = [m for m in (getattr(self, n) for n in self._tp_submodules) if isinstance(m, Linear)]
-        storage = sum(m.storage_size() for m in linears)
-        storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_kv_b}"))
+        # Deduplicate q_proj / q_b_proj alias when q_lora_rank is set
+        seen_ids = set()
+        uniq_linears = []
+        for m in linears:
+            if id(m) not in seen_ids:
+                seen_ids.add(id(m))
+                uniq_linears.append(m)
+
+        kv_b_bytes = sum(stc.get_tensor_sizes(f"{self.key}.{self.key_kv_b}"))
+        sinks_bytes = sum(stc.get_tensor_sizes(f"{self.key}.{self.key_sinks}")) if self.key_sinks else 0
+        norm_bytes = 0
         for n in ("q_a_layernorm", "kv_a_layernorm", "idx_k_norm"):
             if getattr(self, n) is not None:
-                storage += sum(stc.get_tensor_sizes(getattr(self, n).key))
+                norm_bytes += sum(stc.get_tensor_sizes(getattr(self, n).key))
+        kpool_bytes = 0
         if self.index_kpool:
             for n in ("index_kpool_compress_ape", "index_kpool_compress_gate"):
-                storage += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_indexer}.{n}"))
-        for cl in self.cache_layers:
-            storage += cl.storage_size()
-        for rl in self.recurrent_layers:
-            storage += rl.storage_size()
-        overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
-        overhead_s = 0
-        for cl in self.cache_layers:
-            overhead_s += cl.overhead_size()
-        for rl in self.recurrent_layers:
-            overhead_s += rl.layer.overhead_size()
-        # Per-token transients: q (nope + pe) and its absorbed latent form, the latent attention
-        # output and the unfolded o rows, plus the new latent/rope row itself
-        overhead_s += self.num_q_heads * (self.qk_head_dim + self.kv_lora_rank + self.qk_rope_head_dim) \
-            * torch.half.itemsize
-        overhead_s += self.num_q_heads * (self.kv_lora_rank + self.v_head_dim) * torch.half.itemsize
-        overhead_s += (self.kv_lora_rank + self.qk_rope_head_dim) * torch.half.itemsize
-        recons = max((m.recons_size() for m in linears), default = 0)
+                kpool_bytes += sum(stc.get_tensor_sizes(f"{self.key}.{self.key_indexer}.{n}"))
+        cache_bytes = sum(cl.storage_size() for cl in self.cache_layers) + sum(rl.storage_size() for rl in self.recurrent_layers)
+        cache_overhead = sum(cl.overhead_size() for cl in self.cache_layers) + sum(rl.layer.overhead_size() for rl in self.recurrent_layers)
+        head_overhead = (
+            self.num_q_heads * (self.qk_head_dim + self.kv_lora_rank + self.qk_rope_head_dim)
+            + self.num_q_heads * (self.kv_lora_rank + self.v_head_dim)
+        ) * torch.half.itemsize
+        kv_overhead = (self.kv_lora_rank + self.qk_rope_head_dim) * torch.half.itemsize
+        recons = max((m.recons_size() for m in uniq_linears), default = 0)
+
+        if head_align is None:
+            storage = sum(m.storage_size() for m in uniq_linears) + kv_b_bytes + sinks_bytes + norm_bytes + kpool_bytes + cache_bytes
+            overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize
+            overhead_s = cache_overhead + head_overhead + kv_overhead
+            tpa = TPAllocation(
+                key = self.key,
+                channel_width = self.num_q_heads,
+                channel_unit = "heads",
+                storage_per_device = 0,
+                storage_to_split = storage,
+                overhead_per_device = overhead_d,
+                overhead_to_split = overhead_s,
+                recons_temp = recons,
+                channels_to_split = 1,
+                limit_key = "attn",
+                max_devices = 1,
+                affinity_key = self.tp_affinity,
+            )
+            return [tpa]
+
+        split_names = {"q_b_proj" if self.q_lora_rank is not None else "q_proj", "o_proj", "out_gate", "head_gate"}
+        split_ids = {id(getattr(self, n)) for n in split_names if getattr(self, n) is not None}
+        storage_s = sum(m.storage_size() for m in uniq_linears if id(m) in split_ids) + kv_b_bytes + sinks_bytes
+        storage_d = sum(m.storage_size() for m in uniq_linears if id(m) not in split_ids) + norm_bytes + kpool_bytes + cache_bytes
+        overhead_d = self.hidden_size * (self.out_dtype or torch.half).itemsize + cache_overhead + kv_overhead
         tpa = TPAllocation(
             key = self.key,
-            channel_width = self.num_q_heads,
+            channel_width = head_align,
             channel_unit = "heads",
-            storage_per_device = 0,
-            storage_to_split = storage,
+            storage_per_device = storage_d,
+            storage_to_split = storage_s,
             overhead_per_device = overhead_d,
-            overhead_to_split = overhead_s,
+            overhead_to_split = head_overhead,
             recons_temp = recons,
-            channels_to_split = 1,
+            channels_to_split = self.num_q_heads // head_align,
             limit_key = "attn",
-            max_devices = 1,
+            max_devices = None,
             affinity_key = self.tp_affinity,
         )
         return [tpa]
@@ -2150,16 +2217,35 @@ class MLAttention(Module):
         consumer = local_context["consumer"]
         first, last, unit = plan[key]
         assert unit == "heads"
+        total_heads = exported["num_q_heads"]
         num_q_heads = last - first
-        assert num_q_heads in (0, exported["num_q_heads"]), \
-            "MLA layers run whole on one device (allocation max_devices = 1)"
+        is_split = 0 < num_q_heads < total_heads
+        assert not is_split or _mla_split_enabled(), \
+            "MLA layers run whole on one device (set EXL3_TP_MLA_SPLIT=1 to split by query head)"
+        if is_split:
+            assert exported.get("vha_mix") is None, \
+                "MLA layers with VHA cross-head mixing cannot be split across devices"
+
+        qk_head_dim = kw["qk_nope_head_dim"] + kw["qk_rope_head_dim"]
+        qk_nope_head_dim = kw["qk_nope_head_dim"]
+        v_head_dim = kw["v_head_dim"]
+        q_name = "q_b_proj" if kw["q_lora_rank"] is not None else "q_proj"
+        split_specs = {
+            q_name: (True, first * qk_head_dim, last * qk_head_dim),
+            "o_proj": (False, first * v_head_dim, last * v_head_dim),
+            "out_gate": (True, first * v_head_dim, last * v_head_dim),
+            "head_gate": (True, first, last),
+        } if is_split else {}
 
         def _import(name):
             nonlocal exported, plan
             e = exported.get(name)
-            return e["cls"].tp_import(local_context, e, plan) if (e and num_q_heads) else None
+            if not (e and num_q_heads):
+                return None
+            if name in split_specs:
+                return e["cls"].tp_import_split(local_context, e, plan, split_specs[name])
+            return e["cls"].tp_import(local_context, e, plan)
 
-        # Submodule keys are not in the plan, so every import is the whole (unsplit) module
         submodules = {name: _import(name) for name in MLAttention._tp_submodules}
         module = MLAttention(
             config = None,
@@ -2168,11 +2254,25 @@ class MLAttention(Module):
             submodules = submodules,
         )
         module.device = device
+        module.tp_mla_replicated = is_split
+        module.tp_mla_head_first = first
 
         if num_q_heads:
+            tensor_slices = {
+                "w_uk_flat": (1, first * qk_nope_head_dim, last * qk_nope_head_dim),
+                "w_uv_flat": (1, first * v_head_dim, last * v_head_dim),
+                "sinks": (0, first, last),
+            } if is_split else {}
             for name in MLAttention._tp_tensors:
                 e = exported.get(name)
-                setattr(module, name, consumer.recv(e, cuda = True) if e is not None else None)
+                if e is None:
+                    setattr(module, name, None)
+                elif name in tensor_slices:
+                    sdim, s0, s1 = tensor_slices[name]
+                    t = consumer.recv(e, cuda = True, slice_dim = sdim, first = s0, last = s1)
+                    setattr(module, name, t.contiguous())
+                else:
+                    setattr(module, name, consumer.recv(e, cuda = True))
             cache_layers = exported["cache_layers"]
             if len(cache_layers):
                 module.has_split_cache = True

@@ -236,3 +236,160 @@ def test_hyper_head_mean_survives_export():
     assert imported.mean
     x = torch.randn(2, 3, 4, 8, dtype = torch.float, device = DEVICE)
     torch.testing.assert_close(imported.forward(x, {}), x.mean(dim = 2))
+
+
+@pytest.mark.nogpu
+def test_mla_split_allocation_alignment_and_guards(monkeypatch):
+    from exllamav3.modules import Linear
+
+    class _FakeStc:
+        def __init__(self, exl3_keys = ()):
+            self.exl3_keys = set(exl3_keys)
+        def get_tensor_sizes(self, prefix):
+            return [4096]
+        def has_tensor(self, key):
+            return key in self.exl3_keys
+
+    def _make_linear(key: str, in_f: int, out_f: int, quant_type: str | None):
+        lin = object.__new__(Linear)
+        lin.key = key
+        lin.in_features = in_f
+        lin.out_features = out_f
+        lin.quant_type = quant_type
+        lin.storage_size = lambda: 10000
+        lin.recons_size = lambda: 2048
+        return lin
+
+    def _make_mla(heads: int, nope: int, pe: int, v: int, quant_type: str | None = "exl3", **flags):
+        qk = nope + pe
+        subs = {
+            "q_a_proj": _make_linear("l.q_a", HID, 96, quant_type),
+            "q_a_layernorm": FakeChild("q_a_norm"),
+            "q_b_proj": _make_linear("l.q_b", 96, heads * qk, quant_type),
+            "kv_a_proj_with_mqa": _make_linear("l.kv_a", HID, D_C + pe, quant_type),
+            "kv_a_layernorm": FakeChild("kv_a_norm"),
+            "o_proj": _make_linear("l.o", heads * v, HID, quant_type),
+        }
+        if flags.get("key_out_gate"):
+            subs["out_gate"] = _make_linear("l.out_gate", HID, heads * v, quant_type)
+        m = MLAttention(
+            config = None, key = "model.layers.0.self_attn", layer_idx = 0, hidden_size = HID,
+            num_q_heads = heads, kv_lora_rank = D_C, qk_nope_head_dim = nope, qk_rope_head_dim = pe,
+            v_head_dim = v, rope_settings = None, q_lora_rank = 96, out_dtype = torch.float,
+            submodules = subs, **flags,
+        )
+        m.config = type("Cfg", (), {"stc": _FakeStc()})()
+        return m
+
+    # Default (EXL3_TP_MLA_SPLIT=0): stays single-device
+    monkeypatch.setenv("EXL3_TP_MLA_SPLIT", "0")
+    tpa0 = _make_mla(32, 192, 64, 256, key_out_gate = "linear_gate").make_tp_allocation({})[0]
+    assert tpa0.max_devices == 1 and tpa0.channels_to_split == 1 and tpa0.channel_width == 32
+
+    # Enabled: Hy4/4.1 geometry (qk=256, v=256 -> 128-aligned per head -> channel_width=1)
+    monkeypatch.setenv("EXL3_TP_MLA_SPLIT", "1")
+    tpa_hy = _make_mla(32, 192, 64, 256, key_out_gate = "linear_gate").make_tp_allocation({})[0]
+    assert tpa_hy.max_devices is None
+    assert tpa_hy.channel_width == 1
+    assert tpa_hy.channels_to_split == 32
+    assert tpa_hy.storage_per_device > 0 and tpa_hy.storage_to_split > 0
+
+    # DeepSeek-V3 geometry (qk=192, v=128 -> EXL3 128-alignment needs pairs: channel_width=2)
+    tpa_ds = _make_mla(128, 128, 64, 128).make_tp_allocation({})[0]
+    assert tpa_ds.max_devices is None
+    assert tpa_ds.channel_width == 2
+    assert tpa_ds.channels_to_split == 64
+
+    # VHA cross-head mixing (ERNIE 5.5) must stay single-device
+    tpa_vha = _make_mla(32, 192, 64, 256, key_vha_u = "vha_u", key_vha_v = "vha_v").make_tp_allocation({})[0]
+    assert tpa_vha.max_devices == 1 and tpa_vha.channels_to_split == 1
+
+    # Shared indexer / affinity group (GLM-MoE-DSA) must stay single-device
+    tpa_aff = _make_mla(32, 192, 64, 256, indexer_mode = "shared", tp_affinity = "g0").make_tp_allocation({})[0]
+    assert tpa_aff.max_devices == 1 and tpa_aff.channels_to_split == 1
+
+
+@pytest.mark.nogpu
+def test_mla_split_import_slices_projections_and_tensors(monkeypatch):
+    monkeypatch.setenv("EXL3_TP_MLA_SPLIT", "1")
+    m = bare_mla(
+        indexer_mode = "full", index_n_heads = 4, index_head_dim = 32, index_topk = 512,
+        key_out_gate = "linear_gate", key_head_gate = "head_gate", key_sinks = "sinks",
+    )
+    m.out_gate = FakeChild("out_gate")
+    m.head_gate = FakeChild("head_gate")
+    m.sinks = torch.arange(HEADS, dtype = torch.float, device = DEVICE)
+    exported = m.tp_export(plan = {}, producer = FakeProducer())
+
+    seen = {}
+    class SplitSpy:
+        @staticmethod
+        def tp_import_split(local_context, exp, plan, split):
+            seen[exp["key"]] = split
+            return FakeChild(exp["key"])
+        @staticmethod
+        def tp_import(local_context, exp, plan):
+            seen[exp["key"]] = "whole"
+            return FakeChild(exp["key"])
+
+    for n in MLAttention._tp_submodules:
+        if exported.get(n) is not None:
+            exported[n]["cls"] = SplitSpy
+
+    full_plan = {
+        0: {m.key: (0, 4, "heads")},
+        1: {m.key: (4, 8, "heads")},
+    }
+    lctx = ctx(consumer = FakeConsumer())
+    lctx["plan"] = full_plan
+    lctx["active_devices"] = [0, 1]
+    lctx["device"] = 1
+    with stub_loading(MLAttention):
+        shard = MLAttention.tp_import(lctx, exported, full_plan[1])
+
+    qk = NOPE + PE
+    assert shard.num_q_heads == 4
+    assert shard.tp_reduce and shard.tp_owner is None
+    assert shard.tp_mla_replicated and shard.tp_mla_head_first == 4
+    assert seen["q_b_proj"] == (True, 4 * qk, 8 * qk)
+    assert seen["o_proj"] == (False, 4 * V, 8 * V)
+    assert seen["out_gate"] == (True, 4 * V, 8 * V)
+    assert seen["head_gate"] == (True, 4, 8)
+    for rep_name in ("q_a_proj", "q_a_layernorm", "kv_a_proj_with_mqa", "kv_a_layernorm",
+                     "idx_wq_b", "idx_wk", "idx_k_norm", "idx_weights"):
+        assert seen[rep_name] == "whole", f"{rep_name} should be replicated"
+    assert shard.w_uk_flat.is_contiguous() and tuple(shard.w_uk_flat.shape) == (D_C, 4 * NOPE)
+    assert shard.w_uv_flat.is_contiguous() and tuple(shard.w_uv_flat.shape) == (D_C, 4 * V)
+    assert torch.equal(shard.w_uk_flat, m.w_uk_flat[:, 4 * NOPE : 8 * NOPE])
+    assert torch.equal(shard.w_uv_flat, m.w_uv_flat[:, 4 * V : 8 * V])
+    assert torch.equal(shard.sinks, torch.arange(4, 8, dtype = torch.float, device = DEVICE))
+
+
+@pytest.mark.nogpu
+def test_mla_split_disk_layout_deduplicates_writes():
+    from exllamav3.model.model_tp_fn import mp_disk_layout
+
+    class _FakeLayer:
+        def __init__(self):
+            self.k = torch.zeros((2, 256, 1, 64), dtype = torch.half)
+            self.v = torch.zeros((2, 256, 1, 16), dtype = torch.half)
+        def get_archive_tensors(self):
+            return [self.k, self.v]
+
+    class _FakePool:
+        segments = [(0, 1), (1, 1)]
+
+    def _run_layout(head_first: int):
+        mod = object.__new__(MLAttention)
+        mod.key = "model.layers.0.self_attn"
+        mod.num_kv_heads = 1
+        mod.tp_mla_replicated = True
+        mod.tp_mla_head_first = head_first
+        mod.tp_cache_lookup = {42: [_FakeLayer()]}
+        lctx = {"cpu_page_cache": _FakePool(), "kv_modules": [mod]}
+        return mp_disk_layout(lctx, [42])
+
+    seg0 = _run_layout(0)
+    seg1 = _run_layout(8)
+    assert all(not s["skip_write"] and s["row_offset"] == 0 and s["local_row_bytes"] == s["canonical_row_bytes"] for s in seg0)
+    assert all(s["skip_write"] and s["row_offset"] == 0 and s["local_row_bytes"] == s["canonical_row_bytes"] for s in seg1)

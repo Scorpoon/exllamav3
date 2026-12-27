@@ -802,7 +802,12 @@ def mp_disk_layout(local_context: dict, cache_ids: list[int]) -> list[dict]:
                     rows = PAGE_SIZE if t.dim() >= 2 and t.shape[1] == PAGE_SIZE else 1
                     lrb = nbytes // rows
                     skip_write = False
-                    if total != heads and id(t) in replicated:
+                    if getattr(module, "tp_mla_replicated", False):
+                        row_offset, crb = 0, lrb
+                        # MLA latent K/V and indexer planes are replicated on every rank with heads
+                        # (EXL3_TP_MLA_SPLIT=1); only the rank owning head 0 writes them
+                        skip_write = (getattr(module, "tp_mla_head_first", 0) != 0)
+                    elif total != heads and id(t) in replicated:
                         row_offset, crb = 0, lrb
                         # Only the rank owning head 0 writes the replicated plane to avoid concurrent
                         # duplicate writes to the same file range; every head rank still reads it back
@@ -920,7 +925,9 @@ class DiskRankWorker:
                 raw = t.contiguous().view(_RAW_TORCH[itemsize]).numpy()
                 if spec is None:
                     if write:
-                        region[...] = raw
+                        mod = getattr(layer, "module", None)
+                        if not (getattr(mod, "tp_mla_replicated", False) and getattr(mod, "tp_mla_head_first", 0) != 0):
+                            region[...] = raw
                     else:
                         raw[...] = region
                     continue

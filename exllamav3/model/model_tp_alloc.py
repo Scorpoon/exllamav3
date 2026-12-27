@@ -27,6 +27,7 @@ class TPAllocation:
         limit_key: str = None,
         max_devices: int = None,
         affinity_key: str = None,
+        replicated_source: bool = False,
     ):
         self.key = key
         self.channel_width = channel_width
@@ -44,6 +45,10 @@ class TPAllocation:
         # group leader) lands on: DSA "shared" indexer layers read the selection of the nearest
         # preceding "full" layer out of that layer's process
         self.affinity_key = affinity_key
+        # When True, every device holding >= 1 channel keeps a full copy of any shared cache/indexer
+        # source (e.g. head-split MQA MLA), so pinning to a device only requires that device to hold
+        # at least one channel rather than forcing the entire component onto it
+        self.replicated_source = replicated_source
 
         self.current_split = []
 
@@ -124,7 +129,31 @@ class TPAllocator:
             dev_limit = self.dev_limits.get(c.limit_key) if c.limit_key else None
             if c.max_devices is not None:
                 dev_limit = c.max_devices if dev_limit is None else min(dev_limit, c.max_devices)
-            if c.key in self.pinned or (c.affinity_key is not None and c.affinity_key in affinity_dev):
+            required_dev = None
+            if (
+                c.key in self.pinned
+                and c.replicated_source
+                and c.affinity_key is None
+                and c.channels_to_split > 1
+                and (dev_limit is None or dev_limit > 1)
+            ):
+                # Replicated-source component (head-split MQA MLA): every rank holding channels
+                # keeps a full copy of the cache/indexer source, so a drafter on the pinned device
+                # only needs that device to receive at least one channel rather than forcing the
+                # entire layer onto it.
+                d = self.pinned[c.key]
+                required_dev = d
+                if dev_limit is not None:
+                    dev_limit = min(dev_limit, len(active_devices))
+                    if dev_limit <= 1:
+                        rem_mem_s = [max(r, 1) if i == d else 0 for i, r in enumerate(rem_mem_s)]
+                    else:
+                        others = [0 if i == d else r for i, r in enumerate(rem_mem_s)]
+                        top_k_mask_(others, dev_limit - 1)
+                        rem_mem_s = [max(rem_mem_s[i], 1) if i == d else others[i] for i in range(len(rem_mem_s))]
+                else:
+                    rem_mem_s = [max(r, 1) if i == d else r for i, r in enumerate(rem_mem_s)]
+            elif c.key in self.pinned or (c.affinity_key is not None and c.affinity_key in affinity_dev):
                 # Pinned to a given device or to the group leader's, whatever the memory picture (the
                 # estimate then overshoots there and the load's headroom checks catch a real shortfall)
                 d = self.pinned[c.key] if c.key in self.pinned else affinity_dev[c.affinity_key]
@@ -139,6 +168,12 @@ class TPAllocator:
             # Perform split
             channels = c.channels_to_split
             split = ratio_split(channels, rem_mem_s, chunk_size = 1)
+            if required_dev is not None:
+                if split[required_dev] == 0:
+                    donor = max(range(len(split)), key = lambda i: split[i])
+                    split[donor] -= 1
+                    split[required_dev] += 1
+                mask = [s > 0 for s in split]
             c.current_split = split
             if c.affinity_key is not None and c.affinity_key not in affinity_dev:
                 owners = [i for i, s in enumerate(split) if s]

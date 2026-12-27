@@ -2146,6 +2146,7 @@ class MLAttention(Module):
             limit_key = "attn",
             max_devices = None,
             affinity_key = self.tp_affinity,
+            replicated_source = True,
         )
         return [tpa]
 

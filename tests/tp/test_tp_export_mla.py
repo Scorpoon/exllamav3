@@ -285,6 +285,7 @@ def test_mla_split_allocation_alignment_and_guards(monkeypatch):
     monkeypatch.setenv("EXL3_TP_MLA_SPLIT", "0")
     tpa0 = _make_mla(32, 192, 64, 256, key_out_gate = "linear_gate").make_tp_allocation({})[0]
     assert tpa0.max_devices == 1 and tpa0.channels_to_split == 1 and tpa0.channel_width == 32
+    assert not tpa0.replicated_source
 
     # Enabled: Hy4/4.1 geometry (qk=256, v=256 -> 128-aligned per head -> channel_width=1)
     monkeypatch.setenv("EXL3_TP_MLA_SPLIT", "1")
@@ -293,6 +294,7 @@ def test_mla_split_allocation_alignment_and_guards(monkeypatch):
     assert tpa_hy.channel_width == 1
     assert tpa_hy.channels_to_split == 32
     assert tpa_hy.storage_per_device > 0 and tpa_hy.storage_to_split > 0
+    assert tpa_hy.replicated_source
 
     # DeepSeek-V3 geometry (qk=192, v=128 -> EXL3 128-alignment needs pairs: channel_width=2)
     tpa_ds = _make_mla(128, 128, 64, 128).make_tp_allocation({})[0]
@@ -393,3 +395,69 @@ def test_mla_split_disk_layout_deduplicates_writes():
     seg1 = _run_layout(8)
     assert all(not s["skip_write"] and s["row_offset"] == 0 and s["local_row_bytes"] == s["canonical_row_bytes"] for s in seg0)
     assert all(s["skip_write"] and s["row_offset"] == 0 and s["local_row_bytes"] == s["canonical_row_bytes"] for s in seg1)
+
+
+@pytest.mark.nogpu
+def test_tp_allocator_pinned_replicated_source():
+    from exllamav3.model.model_tp_alloc import TPAllocation, TPAllocator
+
+    def _make_tpa(key: str, *, replicated_source: bool, channels: int = 32, max_devices = None):
+        return TPAllocation(
+            key = key,
+            channel_width = 1,
+            channel_unit = "heads",
+            storage_per_device = 1000,
+            storage_to_split = 3200,
+            overhead_per_device = 10,
+            overhead_to_split = 32,
+            channels_to_split = channels,
+            limit_key = "attn",
+            max_devices = max_devices,
+            replicated_source = replicated_source,
+        )
+
+    # 1. Equal 4 GPUs: pinned replicated-source MLA splits evenly while keeping output rank active
+    tpa = _make_tpa("mla", replicated_source = True)
+    alloc = TPAllocator([tpa], num_tokens = 16, output_num_tokens = 1, pinned = {"mla": 0})
+    alloc.initial_split([100_000] * 4)
+    assert tpa.current_split == [8, 8, 8, 8]
+
+    # 2. Severely skewed memory (output GPU 0 has 0 remaining): donor guarantees split[0] >= 1
+    tpa_skew = _make_tpa("mla", replicated_source = True, channels = 4)
+    filler = TPAllocation(key = "fill", storage_to_split = 10_000, channels_to_split = 1, max_devices = 1)
+    alloc_skew = TPAllocator(
+        [filler, tpa_skew], num_tokens = 16, output_num_tokens = 1,
+        pinned = {"fill": 0, "mla": 0},
+    )
+    alloc_skew.initial_split([10_000, 1_000_000, 1_000_000, 1_000_000])
+    assert tpa_skew.current_split[0] >= 1
+    assert sum(tpa_skew.current_split) == 4
+    assert sum(1 for s in tpa_skew.current_split if s > 0) > 1
+
+    # 3. dev_limits={"attn": 2}: keeps pinned device 0 plus the largest other device (device 2)
+    tpa_lim = _make_tpa("mla", replicated_source = True)
+    alloc_lim = TPAllocator(
+        [tpa_lim], num_tokens = 16, output_num_tokens = 1,
+        dev_limits = {"attn": 2}, pinned = {"mla": 0},
+    )
+    alloc_lim.initial_split([50_000, 100_000, 500_000, 200_000])
+    assert tpa_lim.current_split[0] > 0 and tpa_lim.current_split[2] > 0
+    assert tpa_lim.current_split[1] == 0 and tpa_lim.current_split[3] == 0
+    assert sum(tpa_lim.current_split) == 32
+
+    # 4. dev_limits={"attn": 1}: falls back to whole on pinned device 0
+    tpa_one = _make_tpa("mla", replicated_source = True)
+    alloc_one = TPAllocator(
+        [tpa_one], num_tokens = 16, output_num_tokens = 1,
+        dev_limits = {"attn": 1}, pinned = {"mla": 0},
+    )
+    alloc_one.initial_split([100_000] * 4)
+    assert tpa_one.current_split == [32, 0, 0, 0]
+
+    # 5. Non-replicated source (e.g. GQA for Gemma4 assistant, or MLA with EXL3_TP_MLA_SPLIT=0):
+    #    must stay strictly whole on the pinned device
+    tpa_gqa = _make_tpa("gqa", replicated_source = False)
+    alloc_gqa = TPAllocator([tpa_gqa], num_tokens = 16, output_num_tokens = 1, pinned = {"gqa": 0})
+    alloc_gqa.initial_split([100_000] * 4)
+    assert tpa_gqa.current_split == [32, 0, 0, 0]
+

@@ -425,10 +425,12 @@ class HyV4FlashDFlyModel(Model):
         each verification (and the last prefill) forward leaves for the next round: the selections of the
         target's index layers, in layer order, then its post-final-norm state.
 
-        A tensor-parallel target keeps the source layers the drafter reads whole on its output device
-        (target_source_keys), where the drafter loads as well; the output device's shards run in this
-        process, so the drafter reads their cache layers and selections directly. Those shards only exist
-        once the target has loaded, so the loader calls attach_to() again after _load_tp().
+        A tensor-parallel target keeps the source layers the drafter reads resident on its output device
+        (target_source_keys), where the drafter loads as well: either whole on the output device, or
+        head-split with a replicated MQA cache/indexer (EXL3_TP_MLA_SPLIT=1) and at least one head shard on
+        the output device. Because the output device's shards run in this process, the drafter reads their
+        cache layers and selections directly. Those shards only exist once the target has loaded, so the
+        loader calls attach_to() again after _load_tp().
         """
         config = self.config
         self.attached_model = weakref.ref(target)

@@ -467,6 +467,66 @@ def mp_model_forward_lm_head_argmax(
     return (out_pair, v.dtype) if device == output_device else None
 
 
+def mp_model_forward_lm_head_logits(
+    local_context: dict,
+    shared_input,
+    params: dict,
+    offset: int,
+    gather_devices: list[int] | None,
+    ldims: list[int] | None,
+    vocab_size: int = -1,
+):
+    """
+    Compute full vocabulary logits over a tensor-parallel sharded LM head and gather them onto the
+    output device (used by block drafters such as HyV4Flash DFly2-LC that apply a low-rank logit
+    correction on top of batched base logits).
+    """
+    consumer = local_context["inf_consumer"]
+    device = local_context["device"]
+    output_device = local_context["output_device"]
+    backend = local_context["backend"]
+
+    if isinstance(shared_input, torch.Tensor):
+        x = shared_input.contiguous()
+        if gather_devices is not None:
+            backend.broadcast(x, output_device)
+    elif isinstance(shared_input, tuple):
+        shape, dtype = shared_input
+        x = torch.empty(shape, dtype = dtype, device = device)
+        backend.broadcast(x, output_device)
+    else:
+        x = consumer.recv(shared_input)
+
+    if offset >= 0:
+        module = local_context["logits_module"]
+        x = module.prepare_for_device(x, params)
+        local_logits = module.forward(x, params)
+    else:
+        module = local_context.get("logits_module")
+        out_dtype = getattr(module, "out_dtype", None) or x.dtype
+        local_logits = torch.empty(*x.shape[:-1], 0, dtype = out_dtype, device = device)
+
+    if gather_devices is None:
+        if vocab_size >= 0 and local_logits.shape[-1] > vocab_size:
+            local_logits = local_logits[..., :vocab_size]
+        return local_logits
+
+    if device == output_device:
+        out_shape = list(local_logits.shape)
+        out_shape[-1] = sum(ldims)
+        out_tensor = torch.empty(*out_shape, dtype = local_logits.dtype, device = device)
+    else:
+        out_tensor = None
+
+    backend.gather(local_logits, out_tensor, gather_devices, output_device, ldims)
+
+    if device != output_device:
+        return None
+    if vocab_size >= 0 and out_tensor.shape[-1] > vocab_size:
+        out_tensor = out_tensor[..., :vocab_size]
+    return out_tensor
+
+
 def mp_model_forward_lm_head_topk(
     local_context: dict,
     shared_input: dict,

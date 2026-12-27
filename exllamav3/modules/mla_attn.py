@@ -19,6 +19,7 @@ from .attention_fn.mla_triton import (
 from .attention_fn.bc_attn import MAX_BSZ as _bc_max_bsz
 from .attention_fn.smem import NoFittingConfig
 import os
+import weakref
 
 # Prefill strategy: "mha" (default) up-projects past tiles from the compressed cache and attends
 # in MHA form. ~2.8x fewer FLOPs than running the absorbed form over the whole context. "absorbed"
@@ -258,6 +259,7 @@ class MLAttention(Module):
         # A layer of a drafter that shares its target's K/V reads and writes the target's cache layer at
         # this index (through the target's Cache, which the caller passes) and owns none
         self.cache_layer_idx = cache_layer_idx
+        self.cache_source_shard = None
 
         self.cache_layers = []
         self.recurrent_layers = []
@@ -1490,6 +1492,14 @@ class MLAttention(Module):
         return o_lat
 
 
+    def set_cache_source_shard(self, shard: MLAttention | None):
+        """
+        Bind a shared-K/V drafter's attention module to the TP output-rank target shard that holds
+        its cache layers in this process (None clears the binding for layer-split targets).
+        """
+        self.cache_source_shard = weakref.ref(shard) if shard is not None else None
+
+
     def decode_flash_attn(
         self,
         x: torch.Tensor,
@@ -1506,12 +1516,17 @@ class MLAttention(Module):
         if self.window_ring:
             return self.decode_ring(x, bsz, seqlen, params, cache_seqlens)
 
-        if self.has_split_cache:
-            cache = self.tp_cache_lookup[cache][params.get("layer_instance") or 0]
-
-        layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
-        layer = cache if not hasattr(cache, "layers") else \
-            cache.layers[layer_idx, params.get("layer_instance") or 0]
+        instance = params.get("layer_instance") or 0
+        if self.cache_source_shard is not None:
+            shard = self.cache_source_shard()
+            assert shard is not None, f"{self.key}: TP cache source shard was unloaded"
+            cache_id = cache if isinstance(cache, int) else id(cache)
+            layer = shard.tp_cache_lookup[cache_id][instance]
+        elif self.has_split_cache:
+            layer = self.tp_cache_lookup[cache][instance]
+        else:
+            layer_idx = self.layer_idx if self.cache_layer_idx is None else self.cache_layer_idx
+            layer = cache if not hasattr(cache, "layers") else cache.layers[layer_idx, instance]
 
         # Graph-captured C++ path for the whole decode block (projections through o_proj as one
         # replayed CUDA graph). Falls back to the dispatch path for unsupported configurations,

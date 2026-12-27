@@ -477,6 +477,66 @@ class Model_TPMixin:
         return argmax
 
 
+    def tp_dispatch_lm_head_logits(self, state: torch.Tensor, vocab_size: int | None = None) -> torch.Tensor:
+        """
+        Compute full vocabulary logits over a tensor-parallel sharded LM head and gather them onto
+        the output device. Mirrors tp_dispatch_lm_head_argmax: when state is already on the output
+        GPU and every active device participates, state moves across ranks via GPU-side broadcast
+        without a synchronous D2H copy through SMProducer, and child None acks stay deferred.
+        """
+        head_key = self.modules[self.logit_layer_idx].key
+        ad = {}
+        for device in self.active_devices:
+            a, b, _ = self.plan[device][head_key]
+            if b > a:
+                ad[device] = (a, b - a)
+        vocab = vocab_size if vocab_size is not None else (
+            getattr(self.config, "unpadded_vocab_size", None) or self.config.vocab_size
+        )
+
+        if len(ad) == 1 and self.tp_output_device in ad:
+            self.tp_drain_acks()
+            return self.tp_worker_dispatch_single(
+                self.tp_output_device,
+                mp_model_forward_lm_head_logits,
+                (state, {}, ad[self.tp_output_device][0], None, None, vocab),
+            )
+
+        gd = sorted(set(ad.keys()) | {self.tp_output_device})
+        ldims = [ad[d][1] if d in ad else 0 for d in gd]
+
+        self.tp_drain_acks()
+        gpu_bcast = (
+            state.is_cuda and
+            state.device.index == self.tp_output_device and
+            len(gd) == len(self.active_devices)
+        )
+        if gpu_bcast:
+            child_in = (tuple(state.shape), state.dtype)
+            out_in = state
+        else:
+            shared = self.tp_producer.send(state)
+            child_in = shared
+            out_in = shared
+
+        child_dispatched = []
+        for device in self.active_devices:
+            if device not in gd:
+                continue
+            d_in = out_in if device == self.tp_output_device else child_in
+            offset = ad[device][0] if device in ad else -1
+            d_args = (d_in, {}, offset, gd, ldims, vocab)
+            conn = self.mp_parent_conn[device]
+            if device != self.tp_output_device:
+                _check_command(mp_model_forward_lm_head_logits, d_args)
+                child_dispatched.append(device)
+            conn.send((mp_model_forward_lm_head_logits, d_args))
+
+        self.tp_pending_acks = child_dispatched
+        self.tp_pending_refs = None if gpu_bcast else (child_in,)
+        return self.tp_worker_result(self.tp_output_device)
+
+
     def tp_dispatch_lm_head_topk(
         self,
         args,

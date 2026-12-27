@@ -223,3 +223,204 @@ def test_dfly_sample_from_state_logit_correction_and_conf_with_lc():
     assert ids_b3.shape == (3, 4)
     assert (ids_b3 < unpadded_v).all()
     assert params_b3["draft_conf"].shape == (3, 4)
+
+
+@pytest.mark.nogpu
+def test_dfly_sample_from_state_tp_matches_non_tp():
+    torch.manual_seed(7)
+    h, w, r, v = 8, 12, 4, 16
+    unpadded_v = 13
+
+    head = object.__new__(HyV4DFlyLogitCorrectionHead)
+    head.key = "model.dfly_layers.logit_correction"
+    head.device = torch.device("cpu")
+    head.rank = r
+    head.num_slots = 4
+    head.hidden_norm = _DummyNorm(1.0)
+    head.embed_norm = _DummyNorm(1.0)
+    head.gate_proj = _DummyLinear(torch.randn(w, 2 * h) * 0.1)
+    head.up_proj = _DummyLinear(torch.randn(w, 2 * h) * 0.1)
+    head.down_proj = _DummyLinear(torch.randn(r, w) * 0.1)
+    head.out_proj = _DummyLinear(torch.randn(v, r) * 0.1)
+    head.slot_scale = torch.tensor([0.7, 1.0, 1.2, 0.9])
+
+    lm_w = torch.randn(v, h)
+    lm_head = _DummyLinear(lm_w)
+    te = _DummyEmbed(torch.randn(v, h))
+    conf_head = _DummyLinear(torch.randn(1, h + r), torch.randn(1))
+
+    class _Target:
+        def __init__(self, loaded_tp: bool):
+            self.loaded_tp = loaded_tp
+            self.modules = [te, lm_head]
+            self.logit_layer_idx = 1
+            self.config = SimpleNamespace(vocab_size = v, unpadded_vocab_size = unpadded_v)
+            self.tp_calls = []
+
+        def tp_dispatch_lm_head_logits(self, state: torch.Tensor, vocab_size: int | None = None):
+            self.tp_calls.append((tuple(state.shape), vocab_size))
+            out = lm_head.forward(state, {})
+            return out[..., :vocab_size] if vocab_size is not None else out
+
+    state = torch.randn(2, 4, h).half()
+    seed_emb = torch.randn(2, 1, h).half()
+
+    def _run(loaded_tp: bool):
+        tgt = _Target(loaded_tp)
+        m = object.__new__(HyV4FlashDFlyModel)
+        m.attached_model = weakref.ref(tgt)
+        m.head = head
+        m.input_layer = SimpleNamespace(target_embedding = weakref.ref(te))
+        m.block_size = 4
+        m.sample_from_anchor = True
+        m.use_logit_correction = True
+        m.confidence_head_with_lc = True
+        m.confidence = conf_head
+        p = {
+            "dfly_seed_emb": seed_emb.clone(),
+            "draft_window": 4,
+            "export_draft_conf": True,
+            "suppress_token_id": 2,
+        }
+        ids = HyV4FlashDFlyModel.sample_from_state(m, state.clone(), p)
+        return ids, p["draft_conf"], tgt
+
+    ids_ls, conf_ls, _ = _run(False)
+    ids_tp, conf_tp, tgt_tp = _run(True)
+    assert tgt_tp.tp_calls == [((2, 4, h), unpadded_v)]
+    assert torch.equal(ids_ls, ids_tp)
+    assert torch.equal(conf_ls, conf_tp)
+
+
+@pytest.mark.nogpu
+def test_dfly_attach_to_tp_target_binds_output_shards():
+    from exllamav3.modules import MLAttention, RMSNorm
+
+    def _make_mla(layer_idx: int, num_q_heads: int):
+        a = object.__new__(MLAttention)
+        a.key = f"model.layers.{layer_idx}.self_attn"
+        a.layer_idx = layer_idx
+        a.num_q_heads = num_q_heads
+        a.kv_lora_rank = 64
+        a.qk_rope_head_dim = 16
+        a.indexer_mode = "full"
+        a.index_topk = 64
+        a.cache_source_shard = None
+        return a
+
+    def _make_norm(key: str):
+        n = object.__new__(RMSNorm)
+        n.key = key
+        return n
+
+    class _Emb:
+        pass
+    emb_ls, emb_tp = _Emb(), _Emb()
+    src_ls = _make_mla(2, 8)
+    src_tp = _make_mla(2, 8)
+    norm_ls, norm_tp = _make_norm("model.norm"), _make_norm("model.norm")
+    blk_ls = SimpleNamespace(attn = src_ls)
+    blk_tp = SimpleNamespace(attn = src_tp)
+
+    class _Target:
+        def __init__(self):
+            self.loaded_tp = False
+            self.modules = [emb_ls, blk_ls, norm_ls, object()]
+            self.logit_layer_idx = 3
+
+        def tp_output_rank_modules(self):
+            return [emb_tp, blk_tp, norm_tp, object()]
+
+    dfly_attn = _make_mla(0, 8)
+    dfly = object.__new__(HyV4FlashDFlyModel)
+    dfly.config = SimpleNamespace(dfly_kv_layers = [2], dfly_index_layers = [2])
+    dfly.attn_modules = [dfly_attn]
+    dfly.input_layer = SimpleNamespace(target_embedding = None)
+    dfly.history_width = 64
+    dfly.draft_verifier_params = {}
+
+    target = _Target()
+    # First attach before _load_tp: resolves target_source_keys against target.modules
+    HyV4FlashDFlyModel.attach_to(dfly, target)
+    assert dfly.input_layer.target_embedding() is emb_ls
+    assert dfly_attn.cache_source_shard is None
+    assert HyV4FlashDFlyModel.target_source_keys(dfly) == {"model.layers.2.self_attn"}
+    assert dfly.draft_verifier_params["export_mla_selection"] == frozenset({2})
+    assert dfly.draft_verifier_params["export_state_norm_keys"] == {"model.norm"}
+
+    # Second attach after _load_tp: binds output-rank shards directly
+    target.loaded_tp = True
+    HyV4FlashDFlyModel.attach_to(dfly, target)
+    assert dfly.input_layer.target_embedding() is emb_tp
+    assert dfly_attn.cache_source_shard() is src_tp
+
+    # Missing shard on output rank must fail loudly
+    src_tp.num_q_heads = 0
+    with pytest.raises(AssertionError, match = "not resident on the TP output device"):
+        HyV4FlashDFlyModel.attach_to(dfly, target)
+
+
+@pytest.mark.nogpu
+def test_mp_model_forward_lm_head_logits_single_and_gather():
+    from exllamav3.model.model_tp_fn import mp_model_forward_lm_head_logits
+
+    torch.manual_seed(3)
+    h, v_full, v_unpadded = 8, 16, 13
+    w_full = torch.randn(v_full, h)
+    x = torch.randn(2, 3, h)
+    expected = F.linear(x, w_full)[..., :v_unpadded]
+
+    # Single-rank fast path (no gather)
+    ctx_single = {
+        "inf_consumer": None,
+        "device": 0,
+        "output_device": 0,
+        "backend": None,
+        "logits_module": _DummyLinear(w_full),
+    }
+    out_single = mp_model_forward_lm_head_logits(ctx_single, x, {}, 0, None, None, v_unpadded)
+    assert torch.allclose(out_single, expected, atol = 1e-5)
+
+    # Multi-rank gather path across 2 shards + 1 empty rank (ldim=0)
+    gathered_chunks = {}
+
+    class _FakeGatherBackend:
+        def broadcast(self, t, src):
+            pass
+
+        def gather(self, local, out, devices, out_dev, ldims):
+            gathered_chunks[len(gathered_chunks)] = local.clone()
+            if out is not None:
+                pos = 0
+                for d_idx, ldim in enumerate(ldims):
+                    if ldim > 0:
+                        out[..., pos : pos + ldim] = gathered_chunks[d_idx]
+                        pos += ldim
+
+    backend = _FakeGatherBackend()
+    shards = [(0, _DummyLinear(w_full[:10])), (10, _DummyLinear(w_full[10:])), (-1, None)]
+    ldims = [10, 6, 0]
+    gather_devs = [0, 1, 2]
+    results = []
+    cpu = torch.device("cpu")
+    for dev, (off, mod) in enumerate(shards):
+        if mod is not None:
+            mod.out_dtype = torch.float
+        lctx = {
+            "inf_consumer": None,
+            "device": cpu,
+            "output_device": cpu if dev == 2 else torch.device("meta"),
+            "backend": backend,
+            "logits_module": mod,
+        }
+        inp = x if dev == 2 else (tuple(x.shape), x.dtype)
+        # Seed dummy x for non-output ranks in this CPU unit test
+        if dev != 2:
+            backend.broadcast = lambda t, src, _x=x: t.copy_(_x)
+        else:
+            backend.broadcast = lambda t, src: None
+        results.append(mp_model_forward_lm_head_logits(lctx, inp, {}, off, gather_devs, ldims, v_unpadded))
+
+    assert results[0] is None and results[1] is None
+    assert results[2].shape == (2, 3, v_unpadded)
+    assert torch.allclose(results[2], expected, atol = 1e-5)

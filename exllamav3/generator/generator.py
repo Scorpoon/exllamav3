@@ -514,7 +514,7 @@ class Generator:
         self._sparse_flag = False
         # EXL3_TP_SPARSE_DRAFT: the same subset head for a TP target, held on the output device
         _tp_sd = os.environ.get("EXL3_TP_SPARSE_DRAFT", "0").strip()
-        if _tp_sd not in ("", "0") and self.mtp_draft and model.loaded_tp:
+        if _tp_sd not in ("", "0") and self.mtp_draft and model.loaded_tp and not getattr(self.draft_model, "use_logit_correction", False):
             try:
                 from ..modules.sparse_head import token_stats_path
                 from ..modules.sparse_head_tp import make_tp_sparse_head
@@ -527,7 +527,7 @@ class Generator:
                 print(f" !! TP sparse draft head disabled: {e!r}")
                 self.sparse_head = None
                 model.tp_sparse_head = None
-        if sparse_draft_head and self.draft_model is not None and not model.loaded_tp:
+        if sparse_draft_head and self.draft_model is not None and not model.loaded_tp and not getattr(self.draft_model, "use_logit_correction", False):
             from ..modules.sparse_head import token_stats_path
             # Drafters with a head of their own (Gemma4 assistant) take the subset there; the others borrow the
             # target's head and the subset mirrors it

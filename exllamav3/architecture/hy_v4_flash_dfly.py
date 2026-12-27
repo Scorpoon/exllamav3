@@ -423,25 +423,43 @@ class HyV4FlashDFlyModel(Model):
         """
         Bind to the target: its embedding table for the input layer and the correction head, and the exports
         each verification (and the last prefill) forward leaves for the next round: the selections of the
-        target's index layers, in layer order, then its post-final-norm state
+        target's index layers, in layer order, then its post-final-norm state.
+
+        A tensor-parallel target keeps the source layers the drafter reads whole on its output device
+        (target_source_keys), where the drafter loads as well; the output device's shards run in this
+        process, so the drafter reads their cache layers and selections directly. Those shards only exist
+        once the target has loaded, so the loader calls attach_to() again after _load_tp().
         """
         config = self.config
-        assert not target.loaded_tp, "HyV4Flash DFly: tensor-parallel targets are not supported"
         self.attached_model = weakref.ref(target)
-        self.input_layer.target_embedding = weakref.ref(target.modules[0])
-        target_norm = target.modules[target.logit_layer_idx - 1]
+        loaded_tp = getattr(target, "loaded_tp", False)
+        modules = target.tp_output_rank_modules() if loaded_tp else target.modules
+        self.input_layer.target_embedding = weakref.ref(modules[0])
+        target_norm = modules[target.logit_layer_idx - 1]
         assert isinstance(target_norm, RMSNorm), "Expected the target's final RMSNorm right before its head"
 
-        target_attn = {m.attn.layer_idx: m.attn for m in target.modules if isinstance(getattr(m, "attn", None), MLAttention)}
+        target_attn = {
+            m.attn.layer_idx: m.attn for m in modules
+            if isinstance(getattr(m, "attn", None), MLAttention)
+        }
         for attn, t in zip(self.attn_modules, config.dfly_kv_layers):
             src = target_attn[t]
             assert (src.kv_lora_rank, src.qk_rope_head_dim) == (attn.kv_lora_rank, attn.qk_rope_head_dim), \
                 f"{attn.key}: latent K/V geometry differs from target layer {t}"
+            if loaded_tp:
+                assert src.num_q_heads > 0, \
+                    f"HyV4Flash DFly: target layer {t} is not resident on the TP output device"
+                attn.set_cache_source_shard(src)
+            else:
+                attn.set_cache_source_shard(None)
         index_layers = sorted(set(config.dfly_index_layers))
         for t in index_layers:
             src = target_attn[t]
             assert src.indexer_mode == "full" and -(-src.index_topk // 32) * 32 == self.history_width, \
                 f"HyV4Flash DFly: target layer {t} makes no selection of the expected width"
+            if loaded_tp:
+                assert src.num_q_heads > 0, \
+                    f"HyV4Flash DFly: target index layer {t} is not resident on the TP output device"
         self.selection_slots = [index_layers.index(t) for t in config.dfly_index_layers]
         self.draft_verifier_params.update({
             "export_mla_selection": frozenset(index_layers),
@@ -450,9 +468,9 @@ class HyV4FlashDFlyModel(Model):
 
 
     def target_source_keys(self) -> set[str]:
-        """The target's attention modules whose cache the drafter shares, by key. Call after attach_to()"""
+        """The target's attention modules whose cache or selections the drafter shares, by key. Call after attach_to()"""
         target = self.attached_model()
-        layers = set(self.config.dfly_kv_layers)
+        layers = set(self.config.dfly_kv_layers) | set(self.config.dfly_index_layers)
         return {
             m.attn.key for m in target.modules
             if isinstance(getattr(m, "attn", None), MLAttention) and m.attn.layer_idx in layers
@@ -551,11 +569,15 @@ class HyV4FlashDFlyModel(Model):
         ids, conf, prob_cols = [], [], []
 
         if self.use_logit_correction:
-            lm = target.modules[target.logit_layer_idx]
             step_states = state[:, slot_offset : slot_offset + window].contiguous()
-            base_logits = lm.forward(lm.prepare_for_device(step_states, params), params).float()
             vlim = params.get("vocab_limit") or getattr(target.config, "unpadded_vocab_size", target.config.vocab_size)
-            base_logits = to_device(base_logits[..., :vlim], head.device)
+            if getattr(target, "loaded_tp", False):
+                base_logits = target.tp_dispatch_lm_head_logits(step_states, vocab_size = vlim).float()
+                base_logits = to_device(base_logits, head.device)
+            else:
+                lm = target.modules[target.logit_layer_idx]
+                base_logits = lm.forward(lm.prepare_for_device(step_states, params), params).float()
+                base_logits = to_device(base_logits[..., :vlim], head.device)
             suppress = params.get("suppress_token_id")
             for step in range(window):
                 slot_h = step_states[:, step : step + 1]

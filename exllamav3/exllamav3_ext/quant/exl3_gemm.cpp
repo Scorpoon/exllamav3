@@ -196,7 +196,7 @@ int exl3_gemm_gr
         return 94;
     }
 
-    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 8
+    if (force_shape_idx <= 0 && force_num_sms <= 0 && size_m >= 1 && size_m <= 16
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
         if (exl3_gemv_multirow_try_launch
@@ -1128,7 +1128,7 @@ int exl3_mgemm_gr
     }
 
 #if defined(USE_ROCM)
-    if (size_m >= 1 && size_m <= 8 && force_shape_idx <= 0 && force_num_sms <= 0
+    if (size_m >= 1 && size_m <= 16 && force_shape_idx <= 0 && force_num_sms <= 0
         && (!half_k || exl3_rocm_half_gemv_enabled()))
     {
         if (exl3_mgemv_multirow_try_launch

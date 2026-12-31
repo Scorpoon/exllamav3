@@ -230,11 +230,12 @@ RTC_INLINE void rtc_exl3_dq8_4bits_fast(u32 a, u32 b, OutT& o0, OutT& o1, OutT& 
 template <int bits, typename PairDec, typename OutT>
 RTC_INLINE void rtc_exl3_dq8_3bits_fast(u32 a, u32 b, int s2, OutT& o0, OutT& o1, OutT& o2, OutT& o3)
 {
-    u32 w7 = rtc_fshift(b, a, s2);
+    u32 w7 = rtc_funnelshift_r(b, a, (u32) s2);
+    u32 hi = a >> s2;
     u32 w6 = w7 >> bits;
     u32 w5 = w6 >> bits;
     u32 w4 = w5 >> bits;
-    u32 w3 = rtc_fshift(b, a, s2 + bits * 4);
+    u32 w3 = rtc_funnelshift_r(w7, hi, (u32) (bits * 4));
     u32 w2 = w3 >> bits;
     u32 w1 = w2 >> bits;
     u32 w0 = w1 >> bits;

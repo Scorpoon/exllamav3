@@ -371,8 +371,6 @@ void* gr_get_norm_buf(int device, size_t need_elems)
     return ptrs[device];
 }
 
-#if !defined(USE_ROCM)
-
 std::shared_ptr<RTCKernel> get_gr_mix_norm_apply_kernel(int device, bool has_apply, bool y_fp32)
 {
     std::string key = "gr_mix_norm_apply_ha" + std::string(has_apply ? "1" : "0")
@@ -406,7 +404,23 @@ std::shared_ptr<RTCKernel> get_gr_mix_gate_upx_kernel(int device)
     );
 }
 
-#endif // !defined(USE_ROCM)
+#if defined(USE_ROCM)
+bool gr_rocm_wave32(int device)
+{
+    if (device < 0) device = at::cuda::current_device();
+    static bool known[GR_MAX_DEVICES] = {};
+    static bool ok[GR_MAX_DEVICES] = {};
+    if (device < 0 || device >= GR_MAX_DEVICES) return false;
+    if (!known[device])
+    {
+        cudaDeviceProp prop;
+        ok[device] = (cudaGetDeviceProperties(&prop, device) == cudaSuccess &&
+                      prop.warpSize == 32 && prop.major >= 11);
+        known[device] = true;
+    }
+    return ok[device];
+}
+#endif
 
 #if defined(USE_ROCM)
 bool gr_fin_cpb_auto_device()
@@ -1062,8 +1076,6 @@ void gr_mix
     }
 }
 
-#if !defined(USE_ROCM)
-
 void gr_mix_norm_apply
 (
     at::Tensor s3,
@@ -1074,6 +1086,10 @@ void gr_mix_norm_apply
     double eps
 )
 {
+#if defined(USE_ROCM)
+    TORCH_CHECK(gr_rocm_wave32(s3.device().index()),
+                "gr_mix_norm_apply: RDNA wave32 (gfx11+) required for the ROCm prefill path");
+#endif
     const Exl3DeviceGuard device_guard(s3.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     int R = (int) s3.size(0);
@@ -1147,27 +1163,16 @@ void gr_mix_gate_upx
     const void* u_p = upx_h.data_ptr();
     const void* xw_p = xw_in.data_ptr();
     void* m_p = mixed_out.data_ptr();
-    size_t smem_bytes = (size_t) (16 * RANK + 512) * sizeof(uint16_t);
 
     auto k = get_gr_mix_gate_upx_kernel(dev);
-    if (smem_bytes > 48 * 1024) k->set_max_dynamic_smem(smem_bytes);
     void* args[] = { &t_p, &u_p, &xw_p, &m_p, &R, &H, &D, &RANK };
+#if !defined(USE_ROCM)
+    size_t smem_bytes = (size_t) (16 * RANK + 512) * sizeof(uint16_t);
+    if (smem_bytes > 48 * 1024) k->set_max_dynamic_smem(smem_bytes);
     k->launch(D / 32, (R + 15) / 16, 1, args, stream, (int) smem_bytes);
-}
-
 #else
-
-void gr_mix_norm_apply(at::Tensor, const c10::optional<at::Tensor>&, const c10::optional<at::Tensor>&, const at::Tensor&, at::Tensor, double)
-{
-    TORCH_CHECK(false, "gr_mix_norm_apply is CUDA-only");
-}
-void gr_mix_silu_post(const at::Tensor&, at::Tensor, c10::optional<at::Tensor>, int64_t)
-{
-    TORCH_CHECK(false, "gr_mix_silu_post is CUDA-only");
-}
-void gr_mix_gate_upx(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor)
-{
-    TORCH_CHECK(false, "gr_mix_gate_upx is CUDA-only");
-}
-
+    TORCH_CHECK(gr_rocm_wave32(dev),
+                "gr_mix_gate_upx: RDNA wave32 (gfx11+) required for the ROCm WMMA gate kernel");
+    k->launch((D + 63) / 64, (R + 63) / 64, 1, args, stream, 0);
 #endif
+}

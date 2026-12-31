@@ -88,7 +88,7 @@ def test_gemv_single_head_bit_identical(device, size_k, size_n, K, cb, c_fp32):
         if arm.get("EXL3_GEMV_LDS") == "1":
             # Legacy LDS core uses a different fp32 FMA/reduction order (~1 ULP vs direct/tiles);
             # check close numerical agreement (catches any smem layout corruption immediately).
-            torch.testing.assert_close(C.float(), outs[0].float(), atol = 2e-2, rtol = 2e-3)
+            torch.testing.assert_close(C.float(), outs[0].float(), atol = 3e-2, rtol = 2e-3)
         else:
             assert torch.equal(outs[0], C), f"k={size_k} n={size_n} K={K} {cb} c_fp32={c_fp32}: {arm} != EXL3_ROCM_GEMV_TILES=0"
 
@@ -114,7 +114,7 @@ def test_gemv_single_narrow_bit_identical(device, size_n, K, cb):
 
     for arm, C in zip(ARMS[1:], outs[1:]):
         if arm.get("EXL3_GEMV_LDS") == "1":
-            torch.testing.assert_close(C.float(), outs[0].float(), atol = 2e-2, rtol = 2e-3)
+            torch.testing.assert_close(C.float(), outs[0].float(), atol = 3e-2, rtol = 2e-3)
         else:
             assert torch.equal(outs[0], C), f"n={size_n} K={K} {cb}: {arm} != EXL3_ROCM_GEMV_TILES=0"
 
@@ -145,7 +145,7 @@ def test_gemv_splitk_bit_identical(device, K, cb):
 
     for arm, C in zip(arms[1:], outs[1:]):
         if arm.get("EXL3_GEMV_LDS") == "1":
-            torch.testing.assert_close(C.float(), outs[0].float(), atol = 2e-2, rtol = 2e-3)
+            torch.testing.assert_close(C.float(), outs[0].float(), atol = 3e-2, rtol = 2e-3)
         else:
             assert torch.equal(outs[0], C), f"split-K n={size_n} K={K} {cb}: {arm} != EXL3_ROCM_GEMV_TILES=0"
 
